@@ -5382,9 +5382,6 @@ name = "yaqs"
 version = "0.1.2"
 dependencies = [
  "base64 0.22.1",
- "bzip2-rs",
- "crc32fast",
- "fastrand",
  "minisign-verify 0.2.5",
  "reqwest 0.12.28",
  "semver",
@@ -5400,6 +5397,20 @@ dependencies = [
  "tokio",
  "url",
  "windows-registry",
+ "yaqs-core",
+]
+
+[[package]]
+name = "yaqs-core"
+version = "0.1.0"
+dependencies = [
+ "bzip2-rs",
+ "crc32fast",
+ "fastrand",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
