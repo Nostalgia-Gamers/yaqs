@@ -67,6 +67,11 @@ pub struct Sort {
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub interval: f64,
+    /// Table columns in order: status, lock, vac, name, addr, map, players,
+    /// ping, game, tags, updated.
+    pub columns: Vec<String>,
+    /// "compact" (28 px rows) or "comfortable" (36 px).
+    pub density: String,
     pub sort: Sort,
     pub hide_empty: bool,
     pub hide_offline: bool,
@@ -80,11 +85,13 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             interval: 2.0,
+            columns: ["status", "lock", "name", "addr", "map", "players", "ping", "game", "tags"].map(String::from).to_vec(),
+            density: "compact".into(),
             sort: Sort { key: SortKey::Players, dir: -1 },
             hide_empty: false,
             hide_offline: false,
             hide_full: false,
-            chart_open: true,
+            chart_open: false,
             chart_window: 3600,
             query_rate: 5.0,
         }
@@ -168,7 +175,11 @@ impl State {
         }
         self.tags = pack.tags;
         self.buddies = pack.buddies;
-        self.view = View::All;
+        // A full state (not just an export pack) brings its settings and view.
+        if text.contains("\"settings\"") {
+            self.settings = pack.settings;
+        }
+        self.view = if pack.view == View::Other { View::All } else { pack.view };
         Ok(self.servers.len())
     }
 
@@ -182,7 +193,7 @@ impl State {
             View::Favorites => "Favorites".into(),
             View::Uncategorized => "Uncategorized".into(),
             View::Category { id } => self.categories.iter().find(|c| &c.id == id).map(|c| c.name.clone()).unwrap_or("Category".into()),
-            View::Tag { name } => format!("Tag: {name}"),
+            View::Tag { name } => format!("Tagged {name}"),
         }
     }
 }
@@ -287,6 +298,7 @@ pub struct Row {
     pub favorite: bool,
     pub status: Status,
     pub password: bool,
+    pub vac: bool,
     pub country: Option<SharedString>,
     pub map: SharedString,
     pub humans: u32,
@@ -358,6 +370,7 @@ pub fn build_rows(state: &State, live: &Live, query: &str) -> Vec<Row> {
                 Some(_) => Status::Offline,
             },
             password: real.is_some_and(|i| i.password),
+            vac: real.is_some_and(|i| i.vac),
             country: r.and_then(|r| r.geo.as_ref()).map(|g| g.country_code.clone()).filter(|c| !c.is_empty()).map(Into::into),
             map: real.map(|i| i.map.clone()).unwrap_or_default().into(),
             humans,
@@ -499,10 +512,18 @@ pub fn facts(rules: &[yaqs_core::a2s::Rule]) -> Facts {
     let first = |names: &[&str]| names.iter().find_map(|n| r.get(*n).map(|v| v.trim()).filter(|v| !v.is_empty()).map(String::from));
     let num = |n: &str| r.get(n).and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(0.0);
     let mut limits = vec![];
-    for (cvar, unit) in [("mp_timelimit", "min"), ("mp_maxrounds", "rounds"), ("mp_winlimit", "wins"), ("mp_fraglimit", "frags")] {
-        if num(cvar) > 0.0 {
-            limits.push(format!("{} {unit}", num(cvar)));
-        }
+    let plural = |n: f64, one: &str, many: &str| format!("{n} {}", if n == 1. { one } else { many });
+    if num("mp_timelimit") > 0. {
+        limits.push(format!("{} min", num("mp_timelimit")));
+    }
+    if num("mp_maxrounds") > 0. {
+        limits.push(plural(num("mp_maxrounds"), "round", "rounds"));
+    }
+    if num("mp_winlimit") > 0. {
+        limits.push(plural(num("mp_winlimit"), "win", "wins"));
+    }
+    if num("mp_fraglimit") > 0. {
+        limits.push(format!("{} frags", num("mp_fraglimit")));
     }
     let addons = [
         ("amxmodx_version", "AMX Mod X"),
@@ -517,8 +538,8 @@ pub fn facts(rules: &[yaqs_core::a2s::Rule]) -> Facts {
     Facts {
         next_map: first(&["amx_nextmap", "sm_nextmap", "mp_nextmap", "nextlevel", "cm_nextmap"]),
         time_left: first(&["amx_timeleft", "mp_timeleft", "sm_timeleft"]),
-        limits: (!rules.is_empty()).then(|| if limits.is_empty() { "none".into() } else { limits.join(", ") }),
-        friendly_fire: r.get("mp_friendlyfire").map(|v| if *v != "0" { "on".into() } else { "off".into() }),
+        limits: (!rules.is_empty()).then(|| if limits.is_empty() { "None".into() } else { limits.join(", ") }),
+        friendly_fire: r.get("mp_friendlyfire").map(|v| if *v != "0" { "On".into() } else { "Off".into() }),
         addons: addons
             .iter()
             .filter_map(|(c, n)| r.get(*c).map(|v| format!("{n} {}", v.split_whitespace().next().unwrap_or(""))))

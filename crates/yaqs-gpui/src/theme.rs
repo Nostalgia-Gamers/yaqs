@@ -15,6 +15,7 @@ pub const PANEL: u32 = 0x00182b; // table headers, buttons
 pub const LINE: u32 = 0x002643;
 pub const LINE_DARK: u32 = 0x001d32;
 pub const TEXT: u32 = 0xe6edf2;
+pub const WHITE: u32 = 0xffffff;
 pub const DIM: u32 = 0x99acbb;
 pub const FAINT: u32 = 0x668398;
 pub const ACCENT: u32 = 0x4db8ff;
@@ -33,6 +34,8 @@ pub fn apply(cx: &mut App) {
     Theme::change(ThemeMode::Dark, None, cx);
     Theme::update(cx, |t| {
         t.font_size = px(14.);
+        t.font_family = "Inter".into();
+        t.mono_font_family = "JetBrains Mono".into();
         t.radius = px(8.);
         t.radius_lg = px(10.);
         t.shadow = false;
@@ -41,7 +44,8 @@ pub fn apply(cx: &mut App) {
         t.foreground = c(TEXT);
         t.border = c(LINE);
         t.muted = c(BG);
-        t.muted_foreground = c(DIM);
+        // Placeholders (.field::placeholder is --text-faint).
+        t.muted_foreground = c(FAINT);
         t.ring = c(ACCENT);
         t.caret = c(ACCENT);
         t.selection = c(BLUE).opacity(0.35);
