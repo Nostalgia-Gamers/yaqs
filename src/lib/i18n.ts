@@ -1,4 +1,4 @@
-// Translations: Español (Argentina) and English. The language follows Windows
+// Translations: Español (Argentina) and English. The language follows the system
 // unless the user picks one in Options → Language.
 import { useCallback } from 'react'
 import { db, useDb } from './store'

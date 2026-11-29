@@ -269,12 +269,12 @@ export const es: Dict = {
 
   // Alertas
   'al.title': 'Alertas',
-  'al.intro': 'Las alertas aparecen dentro de YAQS. Activá las notificaciones de Windows para recibirlas con la ventana en segundo plano.',
-  'al.notify': 'Notificaciones de Windows con YAQS en segundo plano',
+  'al.intro': 'Las alertas aparecen dentro de YAQS. Activá las notificaciones del sistema para recibirlas con la ventana en segundo plano.',
+  'al.notify': 'Notificaciones del sistema con YAQS en segundo plano',
   'al.test': 'Enviar notificación de prueba',
   'al.testTitle': 'Las notificaciones de YAQS funcionan',
   'al.testBody': 'Vas a recibir alertas así mientras YAQS esté en segundo plano.',
-  'al.testHint': '¿No apareció nada? Revisá que No molestar esté desactivado y que YAQS esté permitido en Configuración de Windows → Sistema → Notificaciones.',
+  'al.testHint': '¿No apareció nada? Revisá que No molestar esté desactivado y que YAQS tenga permitidas las notificaciones en la configuración del sistema (en Windows: Configuración → Sistema → Notificaciones).',
   'al.sound': 'Reproducir un sonido',
   'al.rules': 'Reglas',
   'al.enabled': 'Activada',

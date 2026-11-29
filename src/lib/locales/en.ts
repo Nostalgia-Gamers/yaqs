@@ -269,11 +269,11 @@ export const en = {
   // Alerts
   'al.title': 'Alerts',
   'al.intro': 'Alerts show inside YAQS. Turn on desktop notifications to get them while the window is in the background.',
-  'al.notify': 'Windows notifications while YAQS is in the background',
+  'al.notify': 'System notifications while YAQS is in the background',
   'al.test': 'Send a test notification',
   'al.testTitle': 'YAQS notifications work',
   'al.testBody': "You'll get alerts like this one while YAQS is in the background.",
-  'al.testHint': 'Nothing showed up? Check that Do not disturb is off and that YAQS is allowed in Windows Settings → System → Notifications.',
+  'al.testHint': 'Nothing showed up? Check that Do not disturb is off and that YAQS may show notifications in your system settings (on Windows: Settings → System → Notifications).',
   'al.sound': 'Play a sound',
   'al.rules': 'Rules',
   'al.enabled': 'Enabled',

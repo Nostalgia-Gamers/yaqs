@@ -15,8 +15,9 @@ concurrency:
 # runners: it is public, and the Default runner group does not allow public
 # repositories, on purpose (anyone can open a pull request here, and its code
 # would run on our machines). GitHub-hosted runners are free for public
-# repositories, so every job runs on them. The app itself (WebView2, MSVC,
-# NSIS) is built on Windows; tests and checks run on Linux.
+# repositories, so every job runs on them. The Windows app (WebView2, MSVC,
+# NSIS) is built on Windows; the Linux packages (.deb, .rpm, AppImage) and the
+# tests and checks run on Linux.
 #
 # Artifacts use GitHub's storage rather than Harbor (ci-actions/artifact): it is
 # free for public repositories and needs no registry credentials here.
@@ -151,9 +152,88 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # Built on the oldest supported Ubuntu, so the .deb and the AppImage also run
+  # on older glibc versions (Ubuntu 22.04+, Debian 12+); the .rpm targets Fedora.
+  # Installed Linux copies update through tauri-plugin-updater: the .deb and
+  # .rpm are reinstalled with dpkg / rpm through pkexec, the AppImage replaces
+  # itself. Each picks its own entry in latest.json by the bundle type that
+  # `tauri build` patches into the binary.
+  build-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Tauri's Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev libxdo-dev libssl-dev build-essential pkg-config file
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Derive the build version
+        id: version
+        run: |
+          v=$(python3 tools/release_version.py "$GITHUB_REF")
+          if [ "$v" = 0.0.0-dev ]; then
+            v=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          fi
+          echo "value=$v" >> "$GITHUB_OUTPUT"
+
+      # Same signing key as Windows. linuxdeploy (the AppImage tool) is itself
+      # an AppImage; the runners have no FUSE, so it runs extracted. rpm can't
+      # express a semver pre-release (0.1.4-beta.1 has a '-'), so betas ship
+      # .deb and AppImage only (see tools/update_manifest.py).
+      - name: Build the Linux packages
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+          APPIMAGE_EXTRACT_AND_RUN: 1
+        run: |
+          v="${{ steps.version.outputs.value }}"
+          config="{\"version\":\"$v\"}"
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            config="{\"version\":\"$v\",\"bundle\":{\"createUpdaterArtifacts\":false}}"
+          fi
+          bundles=deb,appimage
+          case "$v" in *-*) ;; *) bundles=deb,rpm,appimage ;; esac
+          npx tauri build --bundles "$bundles" --config "$config"
+
+      - name: Collect the outputs
+        run: |
+          shopt -s nullglob
+          mkdir -p out
+          b=src-tauri/target/release/bundle
+          cp $b/deb/*.deb* $b/rpm/*.rpm* $b/appimage/*.AppImage* out/
+          ls -l out
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yaqs-linux-x64
+          path: out/*
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [ check, build ]
+    needs: [ check, build, build-linux ]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -169,10 +249,11 @@ jobs:
           git fetch origin master
           git merge-base --is-ancestor "$GITHUB_SHA" origin/master
 
-      - name: Download the build
+      - name: Download the builds
         uses: actions/download-artifact@v4
         with:
-          name: yaqs-windows-x64
+          pattern: yaqs-*-x64
+          merge-multiple: true
           path: dist
 
       - name: The release must not exist yet
@@ -195,11 +276,17 @@ jobs:
           v="${{ needs.build.outputs.version }}"
           cp "dist/YAQS_${v}_x64-setup.exe" dist/YAQS_x64-setup.exe
           cp "dist/YAQS_${v}_x64-portable.exe" dist/YAQS_x64-portable.exe
+          cp "dist/YAQS_${v}_amd64.deb" dist/YAQS_amd64.deb
+          cp "dist/YAQS_${v}_amd64.AppImage" dist/YAQS_amd64.AppImage
+          if [ -f "dist/YAQS-${v}-1.x86_64.rpm" ]; then
+            cp "dist/YAQS-${v}-1.x86_64.rpm" dist/YAQS.x86_64.rpm
+          fi
 
       - name: Write the checksums
         run: |
+          shopt -s nullglob
           cd dist
-          sha256sum *.exe > SHA256SUMS.txt
+          sha256sum *.exe *.deb *.rpm *.AppImage > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Publish the release
@@ -207,6 +294,9 @@ jobs:
         with:
           files: |
             dist/*.exe
+            dist/*.deb
+            dist/*.rpm
+            dist/*.AppImage
             dist/*.sig
             dist/latest.json
             dist/SHA256SUMS.txt

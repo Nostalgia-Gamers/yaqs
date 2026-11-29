@@ -3,7 +3,10 @@
 //! - beta:   the channel-beta release's latest.json, which CI points at the
 //!   newest pre-release or stable version, whichever is newer.
 //!
-//! Installed copies update through tauri-plugin-updater (NSIS installer). A
+//! Installed copies update through tauri-plugin-updater: the NSIS installer on
+//! Windows; on Linux the .deb / .rpm (reinstalled through pkexec) or the
+//! AppImage (replaced in place), each picking its own latest.json entry by the
+//! bundle type `tauri build` patched into the binary. A Windows
 //! portable copy has no installer: it downloads the new portable exe from the
 //! same release, checks it against the updater's public key, swaps it in place
 //! and restarts. Its YAQS-data folder sits next to the exe and is left alone.
@@ -66,6 +69,7 @@ pub async fn install(app: &AppHandle, channel: &str, portable: bool) -> Result<(
         return Ok(());
     };
     // On Windows the installer closes YAQS itself and starts the new version.
+    // On Linux the package or AppImage is replaced while YAQS runs, so restart.
     update.download_and_install(|_, _| {}, || {}).await.map_err(|e| e.to_string())?;
     app.restart();
 }
