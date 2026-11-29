@@ -113,7 +113,7 @@ function beep() {
   } catch { /* audio unavailable */ }
 }
 
-/** Sends a Windows notification right away, to check they show up. */
+/** Sends a system notification right away, to check they show up. */
 export async function testNotification() {
   if (await enableNotifications()) sendNotification({ title: t('al.testTitle'), body: t('al.testBody') })
 }
