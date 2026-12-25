@@ -1,6 +1,6 @@
 # YAQS Desktop
 
-YAQS ("Yet Another Query Server") as an installed Windows and Linux app: a live game-server watcher in the spirit of HLSW, built with **Tauri 2 + Rust + React**. There's no separate server. Rust sends the A2S queries straight from your PC and pushes results to the UI, so it's one small, efficient app.
+YAQS ("Yet Another Query Server") as an installed Windows and Linux app: a live game-server watcher in the spirit of HLSW, built in **Rust with GPUI**, drawn on the GPU with no browser inside. There's no separate server: YAQS sends the A2S queries straight from your PC.
 
 It works with any game that speaks Valve's A2S protocol: GoldSrc (CS 1.6, CZ, DoD, TFC, HL) and Source/Source 2 (CS:S, CS2, TF2, GMod, L4D2, Rust…). LAN servers work too.
 
@@ -39,7 +39,7 @@ Always the newest version:
 
 YAQS checks for a newer version when it starts and every 6 hours. If it finds one, it downloads it, verifies its signature against the public key built into the app, installs it and restarts:
 
-- **Installed copies on Windows** update through Tauri's updater, which runs the new installer in passive mode.
+- **Installed copies on Windows** run the new installer in passive mode.
 - **Portable copies on Windows** download the new portable exe, swap their own file and keep `YAQS-data`.
 - **.deb and .rpm installs on Linux** download the new package and reinstall it; the system asks for your password (pkexec), as for any package install.
 - **AppImages** replace their own file.
@@ -79,33 +79,58 @@ Updates are signed with the key in the `TAURI_SIGNING_PRIVATE_KEY` repository se
 
 ## Portable
 
-`YAQS_<version>_x64-portable.exe` is a single file that needs no install. Any copy of the exe whose name contains "portable" keeps its server list and settings in a `YAQS-data` folder next to itself instead of `%LOCALAPPDATA%`, so the app and its data move together, for example on a USB stick. It needs the WebView2 runtime, which Windows 10 and 11 already include.
+`YAQS_<version>_x64-portable.exe` is a single file that needs no install. Any copy of the exe whose name contains "portable" keeps its server list and settings in a `YAQS-data` folder next to itself instead of `%APPDATA%\ar.nostalgia.yaqs`, so the app and its data move together, for example on a USB stick.
+
+## Your data
+
+The list and settings are in `state.json`, next to the player history (`history.json`):
+
+- Windows: `%APPDATA%\ar.nostalgia.yaqs`
+- Linux: `~/.local/share/ar.nostalgia.yaqs`
+
+Versions before 0.2 were a Tauri app and kept the list in the webview's storage. The first run of 0.2 reads it from there, without changing it, and writes `state.json`.
 
 ## Build
 
-You need Node 20+ and Rust. On Windows: the MSVC toolchain and Visual Studio Build Tools with "Desktop development with C++". On Linux: WebKitGTK and friends:
+You need Rust, and Node 20+ for the country flags. On Windows: the MSVC toolchain and Visual Studio Build Tools with "Desktop development with C++". On Linux:
 
-- Ubuntu/Debian: `sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev build-essential pkg-config file`
-- Fedora: `sudo dnf install webkit2gtk4.1-devel openssl-devel librsvg2-devel libappindicator-gtk3-devel gcc-c++`
+- Ubuntu/Debian: `sudo apt install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libfontconfig-dev build-essential cmake pkg-config`
+- Fedora: `sudo dnf install libxkbcommon-devel libxkbcommon-x11-devel wayland-devel libxcb-devel fontconfig-devel gcc-c++ cmake`
 
 ```sh
-npm install
-npm run tauri dev      # run with hot reload
-npm run tauri build    # Windows: installer in src-tauri/target/release/bundle/nsis
-npm run build:portable # Windows: same, plus bundle/portable/YAQS_<version>_x64-portable.exe
-npx tauri build --bundles deb,rpm,appimage  # Linux: bundle/{deb,rpm,appimage}
-cd src-tauri && cargo test
+npm ci                                  # the flags
+cd crates/yaqs-gpui
+YAQS_DATA=/tmp/yaqs cargo run           # try it without touching your own list
+cargo test
+(cd ../yaqs-core && cargo test)
 ```
+
+Packages:
+
+```sh
+tools/package_linux.sh 0.2.0            # Linux: out/*.deb, .rpm, .AppImage (needs cargo-deb, cargo-generate-rpm)
+cd crates/yaqs-gpui && cargo build --release && npx tauri bundle --bundles nsis   # Windows installer
+node scripts/portable.mjs               # Windows portable exe, from that same build
+```
+
+`tauri bundle` is only the installer maker here. It gives the same installer the Tauri versions had, so those upgrade in place.
 
 ## Layout
 
 ```
-src-tauri/src/a2s.rs       A2S client: challenges, GoldSrc + Source split packets, bzip2
-src-tauri/src/poller.rs    per-server intervals, batched "updates" events to the UI
-src-tauri/src/discover.rs  IP-only port scan, ranges and lists for the add box
-src-tauri/src/addr.rs      input parsing, DNS
-src-tauri/src/geo.rs       batched, cached country/ISP lookups (ip-api.com, non-commercial tier)
-src-tauri/src/master.rs    Steam Web API GetServerList with a 60 s cache
-src-tauri/src/lib.rs       Tauri commands: set_watch, rules, discover, browse
-src/                       React UI (zustand state, saved to localStorage)
+crates/yaqs-core/src/      the backend, no UI
+  a2s.rs                   A2S client: challenges, GoldSrc + Source split packets, bzip2
+  poller.rs                per-server intervals, results in batches
+  discover.rs              IP-only port scan, ranges and lists for the add box
+  history.rs               player counts for the chart
+  geo.rs, master.rs        country/ISP lookups; Steam's master list
+crates/yaqs-gpui/src/      the app
+  app.rs                   the window: state, keyboard, live updates, toolbar
+  model.rs                 what's saved, import/export, table rows, totals
+  sidebar.rs, table.rs, chart.rs, detail.rs, pages.rs   the panels
+  overlay.rs, dialogs.rs   menus, selects, questions, toasts; add, settings, bulk edit
+  alerts.rs                alert rules, notifications, sound
+  i18n.rs                  Español (Argentina) and English
+  migrate.rs, update.rs    the list from Tauri versions; automatic updates
+src/, src-tauri/           the Tauri + React app this replaced (its icons are still used)
 ```

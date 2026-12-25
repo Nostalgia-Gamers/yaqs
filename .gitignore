@@ -4,3 +4,6 @@ dist
 
 # Your own portable copy and its data (YAQS-data); never commit it
 /portable/
+
+# Packages from tools/package_linux.sh
+/out/

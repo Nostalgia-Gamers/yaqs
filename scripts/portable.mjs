@@ -3,12 +3,12 @@
 // Usage: node scripts/portable.mjs [version]   (CI passes the tag's version)
 import { copyFileSync, mkdirSync, readFileSync } from 'node:fs'
 
-const version = process.argv[2] || JSON.parse(readFileSync('src-tauri/tauri.conf.json', 'utf8')).version
-const dir = 'src-tauri/target/release/bundle/portable'
+const version = process.argv[2] || JSON.parse(readFileSync('crates/yaqs-gpui/tauri.conf.json', 'utf8')).version
+const dir = 'crates/yaqs-gpui/target/release/bundle/portable'
 const out = `${dir}/YAQS_${version}_x64-portable.exe`
 mkdirSync(dir, { recursive: true })
 try {
-  copyFileSync('src-tauri/target/release/yaqs.exe', out)
+  copyFileSync('crates/yaqs-gpui/target/release/yaqs.exe', out)
   console.log(`Portable build: ${out}`)
 } catch (e) {
   if (e.code !== 'EBUSY' && e.code !== 'EPERM') throw e

@@ -15,8 +15,8 @@ concurrency:
 # runners: it is public, and the Default runner group does not allow public
 # repositories, on purpose (anyone can open a pull request here, and its code
 # would run on our machines). GitHub-hosted runners are free for public
-# repositories, so every job runs on them. The Windows app (WebView2, MSVC,
-# NSIS) is built on Windows; the Linux packages (.deb, .rpm, AppImage) and the
+# repositories, so every job runs on them. The Windows app (MSVC, NSIS) is
+# built on Windows; the Linux packages (.deb, .rpm, AppImage) and the
 # tests and checks run on Linux.
 #
 # Artifacts use GitHub's storage rather than Harbor (ci-actions/artifact): it is
@@ -37,24 +37,30 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
-      # Tauri links against WebKitGTK on Linux even just to run the tests.
-      - name: Install Tauri's Linux dependencies
+      - name: Install GPUI's Linux dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
-            librsvg2-dev libxdo-dev libssl-dev build-essential pkg-config
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev \
+            libfontconfig-dev build-essential cmake pkg-config
 
-      - name: Install frontend dependencies
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            crates/yaqs-gpui
+            crates/yaqs-core
+
+      # Only for flag-icons, whose SVGs build.rs embeds.
+      - name: Install the flags
         run: npm ci
 
-      # Type-checks the UI (including that es.ts has every key en.ts has) and
-      # produces dist/, which the Rust build embeds.
-      - name: Type-check and build the UI
-        run: npm run build
+      - name: Backend tests
+        working-directory: crates/yaqs-core
+        run: cargo test
 
-      - name: Rust tests
-        working-directory: src-tauri
-        run: cargo test --locked -p yaqs -p yaqs-core
+      - name: App tests
+        working-directory: crates/yaqs-gpui
+        run: cargo test --locked
 
       - name: Release version tool
         run: |
@@ -97,35 +103,40 @@ jobs:
       - name: Cache Rust builds
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri
+          workspaces: crates/yaqs-gpui
 
-      - name: Install frontend dependencies
+      - name: Install the flags and the Tauri CLI
         run: npm ci
 
       # A tag v1.2.3 builds 1.2.3. Other refs keep the version in
-      # tauri.conf.json: the installer needs a numeric version, not 0.0.0-dev.
+      # crates/yaqs-gpui/tauri.conf.json: the installer needs a numeric version, not 0.0.0-dev.
       - name: Derive the build version
         id: version
         run: |
           v=$(python tools/release_version.py "$GITHUB_REF")
           if [ "$v" = 0.0.0-dev ]; then
-            v=$(node -p "require('./src-tauri/tauri.conf.json').version")
+            v=$(node -p "require('./crates/yaqs-gpui/tauri.conf.json').version")
           fi
           echo "value=$v" >> "$GITHUB_OUTPUT"
 
+      # YAQS isn't a Tauri app, but `tauri bundle` packs any binary: it makes the
+      # same NSIS installer the Tauri versions had, so theirs upgrade in place.
       # Update packages are signed with the key whose public half is in
-      # tauri.conf.json; the app refuses anything else. Pull requests from
+      # update.rs; the app refuses anything else. Pull requests from
       # forks get no secrets, so they build without update packages.
       - name: Build the app and installer
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+          YAQS_VERSION: ${{ steps.version.outputs.value }}
+        working-directory: crates/yaqs-gpui
         run: |
+          cargo build --release --locked
           config="{\"version\":\"${{ steps.version.outputs.value }}\"}"
           if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
             config="{\"version\":\"${{ steps.version.outputs.value }}\",\"bundle\":{\"createUpdaterArtifacts\":false}}"
           fi
-          npx tauri build --bundles nsis --config "$config"
+          npx tauri bundle --bundles nsis --config "$config"
 
       - name: Make and sign the portable exe
         env:
@@ -134,14 +145,14 @@ jobs:
         run: |
           node scripts/portable.mjs "${{ steps.version.outputs.value }}"
           if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
-            npx tauri signer sign "src-tauri/target/release/bundle/portable/YAQS_${{ steps.version.outputs.value }}_x64-portable.exe"
+            npx tauri signer sign "crates/yaqs-gpui/target/release/bundle/portable/YAQS_${{ steps.version.outputs.value }}_x64-portable.exe"
           fi
 
       - name: Collect the outputs
         run: |
           mkdir -p out
-          cp src-tauri/target/release/bundle/nsis/*-setup.exe* out/
-          cp src-tauri/target/release/bundle/portable/*-portable.exe* out/
+          cp crates/yaqs-gpui/target/release/bundle/nsis/*-setup.exe* out/
+          cp crates/yaqs-gpui/target/release/bundle/portable/*-portable.exe* out/
           ls -l out
 
       - name: Upload build artifact
@@ -154,10 +165,8 @@ jobs:
 
   # Built on the oldest supported Ubuntu, so the .deb and the AppImage also run
   # on older glibc versions (Ubuntu 22.04+, Debian 12+); the .rpm targets Fedora.
-  # Installed Linux copies update through tauri-plugin-updater: the .deb and
-  # .rpm are reinstalled with dpkg / rpm through pkexec, the AppImage replaces
-  # itself. Each picks its own entry in latest.json by the bundle type that
-  # `tauri build` patches into the binary.
+  # cargo-deb and cargo-generate-rpm make the packages (`tauri bundle` would add
+  # WebKitGTK to their dependencies); see Cargo.toml for what's in them.
   build-linux:
     runs-on: ubuntu-22.04
     steps:
@@ -176,15 +185,15 @@ jobs:
       - name: Cache Rust builds
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri
+          workspaces: crates/yaqs-gpui
 
-      - name: Install Tauri's Linux dependencies
+      - name: Install GPUI's Linux dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
-            librsvg2-dev libxdo-dev libssl-dev build-essential pkg-config file
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev \
+            libfontconfig-dev build-essential cmake pkg-config file
 
-      - name: Install frontend dependencies
+      - name: Install the flags and the Tauri CLI
         run: npm ci
 
       - name: Derive the build version
@@ -192,35 +201,31 @@ jobs:
         run: |
           v=$(python3 tools/release_version.py "$GITHUB_REF")
           if [ "$v" = 0.0.0-dev ]; then
-            v=$(node -p "require('./src-tauri/tauri.conf.json').version")
+            v=$(node -p "require('./crates/yaqs-gpui/tauri.conf.json').version")
           fi
           echo "value=$v" >> "$GITHUB_OUTPUT"
 
-      # Same signing key as Windows. linuxdeploy (the AppImage tool) is itself
-      # an AppImage; the runners have no FUSE, so it runs extracted. rpm can't
-      # express a semver pre-release (0.1.4-beta.1 has a '-'), so betas ship
-      # .deb and AppImage only (see tools/update_manifest.py).
+      - name: Install the packaging tools
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb,cargo-generate-rpm
+
+      # rpm can't express a semver pre-release (0.1.4-beta.1 has a '-'), so
+      # betas ship .deb and AppImage only (see tools/update_manifest.py).
       - name: Build the Linux packages
+        env:
+          YAQS_VERSION: ${{ steps.version.outputs.value }}
+        run: tools/package_linux.sh "$YAQS_VERSION"
+
+      # Same signing key as Windows.
+      - name: Sign the packages
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
-          APPIMAGE_EXTRACT_AND_RUN: 1
         run: |
-          v="${{ steps.version.outputs.value }}"
-          config="{\"version\":\"$v\"}"
-          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
-            config="{\"version\":\"$v\",\"bundle\":{\"createUpdaterArtifacts\":false}}"
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            for f in out/*; do npx tauri signer sign "$f"; done
           fi
-          bundles=deb,appimage
-          case "$v" in *-*) ;; *) bundles=deb,rpm,appimage ;; esac
-          npx tauri build --bundles "$bundles" --config "$config"
-
-      - name: Collect the outputs
-        run: |
-          shopt -s nullglob
-          mkdir -p out
-          b=src-tauri/target/release/bundle
-          cp $b/deb/*.deb* $b/rpm/*.rpm* $b/appimage/*.AppImage* out/
           ls -l out
 
       - name: Upload build artifact
