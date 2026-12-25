@@ -1,12 +1,6 @@
-mod a2s;
-mod addr;
-mod discover;
-mod geo;
-mod history;
-mod master;
-mod poller;
-mod throttle;
 mod update;
+
+use yaqs_core::{a2s, addr, discover, geo, history, master, poller, throttle};
 
 use std::path::PathBuf;
 use std::sync::Arc;

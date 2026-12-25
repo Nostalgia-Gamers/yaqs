@@ -54,7 +54,7 @@ jobs:
 
       - name: Rust tests
         working-directory: src-tauri
-        run: cargo test --locked
+        run: cargo test --locked -p yaqs -p yaqs-core
 
       - name: Release version tool
         run: |
