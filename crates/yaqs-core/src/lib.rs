@@ -1,5 +1,5 @@
-//! The YAQS backend, shared by the Tauri app (src-tauri) and the GPUI spike
-//! (crates/yaqs-gpui). Nothing here knows about a UI: results leave through
+//! The YAQS backend, used by the app in crates/yaqs-gpui
+//! (and by the old Tauri one). Nothing here knows about a UI: results leave through
 //! the poller's sink.
 
 pub mod a2s;

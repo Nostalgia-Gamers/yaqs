@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=YAQS
+Comment=Live game server watcher
+Comment[es]=Monitor de servidores de juegos en vivo
+Exec=yaqs
+Icon=yaqs
+Terminal=false
+Categories=Network;Game;
+StartupWMClass=YAQS

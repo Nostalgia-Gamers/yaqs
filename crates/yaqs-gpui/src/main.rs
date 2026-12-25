@@ -99,6 +99,7 @@ fn main() {
             app.update(cx, |app, cx| {
                 app.save_organize(cx);
                 app.flush();
+                app.save_place();
             });
             history.save();
             async {}

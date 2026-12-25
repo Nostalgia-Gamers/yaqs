@@ -19,6 +19,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 pub type Act = Rc<dyn Fn(&mut Yaqs, &mut Window, &mut Context<Yaqs>)>;
+type Answer = Rc<dyn Fn(&mut Yaqs, String, &mut Window, &mut Context<Yaqs>)>;
+type PickCategory = Rc<dyn Fn(&mut Yaqs, Option<String>, &mut Context<Yaqs>)>;
 
 pub fn act(f: impl Fn(&mut Yaqs, &mut Window, &mut Context<Yaqs>) + 'static) -> Act {
     Rc::new(f)
@@ -72,7 +74,7 @@ pub struct Ask {
     ok: SharedString,
     danger: bool,
     input: Option<Entity<InputState>>,
-    run: Rc<dyn Fn(&mut Yaqs, String, &mut Window, &mut Context<Yaqs>)>,
+    run: Answer,
     _sub: Option<Subscription>,
 }
 
@@ -295,7 +297,7 @@ impl Yaqs {
         }
         items.push(Item::Line);
 
-        let categories = |pick: Rc<dyn Fn(&mut Yaqs, Option<String>, &mut Context<Yaqs>)>| -> Vec<Item> {
+        let categories = |pick: PickCategory| -> Vec<Item> {
             let entry = |name: String, color: Hsla, id: Option<String>| {
                 let pick = pick.clone();
                 Item::swatch(name, color, act(move |this, _, cx| pick(this, id.clone(), cx)))

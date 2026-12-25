@@ -44,8 +44,9 @@ gpui-kit = { version = "0.7", features = ["test-support"] }
 winresource = "0.1"
 
 [profile.release]
-codegen-units = 1
-lto = true
+# Thin rather than fat LTO: fat takes over four minutes to link and the app is
+# idle most of the time either way.
+lto = "thin"
 opt-level = 3
 strip = true
 
@@ -55,3 +56,33 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 opt-level = 2
+
+# Linux packages. The names and paths are the Tauri versions' own, so these
+# replace them. Fonts and flags are inside the binary.
+[package.metadata.deb]
+name = "yaqs"
+maintainer = "Nostalgia Gamers <https://github.com/Nostalgia-Gamers/yaqs>"
+extended-description = "Watch your game servers and other communities' servers in real time: players, maps, ping, rules and alerts."
+section = "net"
+depends = "$auto, libxcb1, libxkbcommon0, libxkbcommon-x11-0"
+recommends = "mesa-vulkan-drivers | vulkan-driver"
+assets = [
+    ["target/release/yaqs", "usr/bin/yaqs", "755"],
+    ["packaging/YAQS.desktop", "usr/share/applications/YAQS.desktop", "644"],
+    ["../../src-tauri/icons/32x32.png", "usr/share/icons/hicolor/32x32/apps/yaqs.png", "644"],
+    ["../../src-tauri/icons/128x128.png", "usr/share/icons/hicolor/128x128/apps/yaqs.png", "644"],
+    ["../../src-tauri/icons/128x128@2x.png", "usr/share/icons/hicolor/256x256@2/apps/yaqs.png", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "yaqs"
+license = ""
+summary = "Live game server watcher"
+auto-req = "builtin"
+assets = [
+    { source = "target/release/yaqs", dest = "/usr/bin/yaqs", mode = "755" },
+    { source = "packaging/YAQS.desktop", dest = "/usr/share/applications/YAQS.desktop", mode = "644" },
+    { source = "../../src-tauri/icons/32x32.png", dest = "/usr/share/icons/hicolor/32x32/apps/yaqs.png", mode = "644" },
+    { source = "../../src-tauri/icons/128x128.png", dest = "/usr/share/icons/hicolor/128x128/apps/yaqs.png", mode = "644" },
+    { source = "../../src-tauri/icons/128x128@2x.png", dest = "/usr/share/icons/hicolor/256x256@2/apps/yaqs.png", mode = "644" },
+]

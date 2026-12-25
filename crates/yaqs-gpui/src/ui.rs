@@ -65,6 +65,12 @@ pub fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> A
     move |window, cx| gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(window, cx)
 }
 
+/// A row's tooltip, written only when it shows: rows redraw many times a second.
+pub fn row_tip(row: &std::rc::Rc<crate::model::Row>, text: impl Fn(&crate::model::Row) -> String + 'static) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let row = row.clone();
+    move |window, cx| gpui_kit::component::tooltip::Tooltip::new(text(&row)).build(window, cx)
+}
+
 /// h1–h3: the display face in white.
 pub fn heading(size: f32, text: impl Into<SharedString>) -> Div {
     div().font_family(DISPLAY).text_size(px(size)).font_weight(FontWeight::BOLD).line_height(relative(1.15)).text_color(c(WHITE)).child(text.into())

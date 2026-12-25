@@ -322,7 +322,7 @@ impl TableDelegate for ServerTable {
             Col::Status => h_flex()
                 .id(("status", ix))
                 .size_full()
-                .tooltip(ui::tip(match row.status {
+                .tooltip(ui::row_tip(row, |row| match row.status {
                     Status::Waiting => t().row_waiting.to_string(),
                     Status::Online => t().row_online.into(),
                     Status::Offline => (t().row_offline_err)(row.error.as_deref().unwrap_or("")),
@@ -403,7 +403,7 @@ impl TableDelegate for ServerTable {
                     .id(("players", ix))
                     .size_full()
                     .gap(px(8.))
-                    .tooltip(ui::tip((t().row_slots)(row.humans as usize, row.bots as usize, row.max as usize, row.reserved as usize, row.full)))
+                    .tooltip(ui::row_tip(row, |r| (t().row_slots)(r.humans as usize, r.bots as usize, r.max as usize, r.reserved as usize, r.full)))
                     .child(
                         h_flex()
                             .w(px(58.))

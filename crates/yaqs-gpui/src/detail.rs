@@ -300,7 +300,7 @@ impl Yaqs {
                                 .justify_center()
                                 .when(favorite, |b| b.text_color(c(WARN)))
                                 .tooltip(ui::tip(if favorite { t.row_unfavorite } else { t.row_favorite }))
-                                .on_click(cx.listener(move |this, _, _, cx| this.set_favorite(&[a3.clone()], None, cx))),
+                                .on_click(cx.listener(move |this, _, _, cx| this.set_favorite(std::slice::from_ref(&a3), None, cx))),
                         )
                     })
                     .when(saved.is_none(), |d| {
@@ -619,7 +619,7 @@ impl Yaqs {
                 let choices = self.category_choices();
                 let a = addr.clone();
                 let category = self.select_box("dt-category", s.category.as_deref().unwrap_or(""), choices, cx, move |this, v, _, cx| {
-                    this.move_to_category(&[a.clone()], Some(v).filter(|v| !v.is_empty()), cx);
+                    this.move_to_category(std::slice::from_ref(&a), Some(v).filter(|v| !v.is_empty()), cx);
                 });
                 let tag_box = self.tag_box(TagBox::Detail, 110., 24., window, cx);
                 let full_at = info.as_ref().map(|i| (i.max_players as u32).saturating_sub(s.reserved.unwrap_or(0)) as usize);
@@ -637,7 +637,7 @@ impl Yaqs {
                             .tooltip(ui::tip(t.dt_remove_tag))
                             .child(ui::chip(format!("{tag} ✕"), color))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.state.remove_tag(&[a.clone()], &tag);
+                                this.state.remove_tag(std::slice::from_ref(&a), &tag);
                                 this.changed(cx);
                             }))
                     }))
@@ -667,7 +667,7 @@ impl Yaqs {
                             .child(div().text_color(c(FAINT)).child((t.dt_added)(&ago(s.added_at as u64, now))))
                             .child(ui::btn_ghost("dt-remove", t.dt_remove_from_list).text_color(c(BAD)).on_click(cx.listener(move |this, _, window, cx| {
                                 let a = a.clone();
-                                this.confirm(question.clone(), t.remove, window, cx, move |this, _, cx| this.remove_servers(&[a.clone()], cx));
+                                this.confirm(question.clone(), t.remove, window, cx, move |this, _, cx| this.remove_servers(std::slice::from_ref(&a), cx));
                             }))),
                     );
             }

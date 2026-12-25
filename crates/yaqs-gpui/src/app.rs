@@ -59,6 +59,9 @@ pub struct Yaqs {
     pub focus: FocusHandle,
     pub window_active: bool,
     title: String,
+    /// The window's place last frame, and the one in window.json.
+    place: Option<WindowPlace>,
+    saved_place: Option<WindowPlace>,
 
     table: Entity<TableState<ServerTable>>,
     table_view: Entity<TableHost>,
@@ -144,7 +147,6 @@ impl Yaqs {
                 }
             }),
             cx.observe_window_activation(window, |this, window, _| this.window_active = window.is_window_active()),
-            cx.observe_window_bounds(window, |this, window, cx| this.remember_place(window, cx)),
         ];
 
         // Live results: the poller flushes every 200 ms.
@@ -163,6 +165,7 @@ impl Yaqs {
         let tick = cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_secs(5)).await;
             let alive = this.update(cx, |this, cx| {
+                this.save_place();
                 this.refresh_chart(false);
                 if this.state.settings.columns.iter().any(|c| c == "updated") {
                     this.table_view.update(cx, |_, cx| cx.notify());
@@ -188,6 +191,8 @@ impl Yaqs {
             focus: cx.focus_handle(),
             window_active: window.is_window_active(),
             title: String::new(),
+            place: None,
+            saved_place: None,
             table,
             table_view,
             sidebar_view,
@@ -348,8 +353,12 @@ impl Yaqs {
         }
     }
 
-    fn remember_place(&mut self, window: &Window, _: &mut Context<Self>) {
-        WindowPlace::of(window.window_bounds()).save(&self.dir);
+    /// Writes where the window is, if it moved since the last time.
+    pub fn save_place(&mut self) {
+        if let Some(p) = self.place.filter(|p| self.saved_place != Some(*p)) {
+            p.save(&self.dir);
+            self.saved_place = Some(p);
+        }
     }
 
     // Live data
@@ -380,6 +389,11 @@ impl Yaqs {
         }
         self.refresh_rows(cx);
         self.flash_ticker(cx);
+        // While flashes fade, the ticker's next frame (at most 66 ms away, or
+        // 125) shows the new rows too; no need for one more in between.
+        if !self.flash_ticking {
+            self.notify_main(cx);
+        }
     }
 
     /// Whether the middle shows the server table (and not a wall or a page).
@@ -395,22 +409,36 @@ impl Yaqs {
         }
     }
 
-    /// While a flash fades, wakes only the table or wall about 15 times a second.
+    /// While a flash fades, wakes only the table or wall: 15 times a second
+    /// while the color changes fast, 8 for the slow end of the fade.
     fn flash_ticker(&mut self, cx: &mut Context<Self>) {
-        let fading = |this: &Self| this.state.view.is_list() && this.live.changes.values().any(|(at, _)| at.elapsed() < crate::table::FLASH);
-        if self.flash_ticking || !fading(self) {
+        const FAST: Duration = Duration::from_millis(66);
+        const SLOW: Duration = Duration::from_millis(125);
+        /// How long until the next frame, or None when no flash is left.
+        fn next(this: &Yaqs) -> Option<Duration> {
+            if !this.state.view.is_list() {
+                return None;
+            }
+            let newest = this.live.changes.values().map(|(at, _)| at.elapsed()).min().filter(|t| *t < crate::table::FLASH)?;
+            Some(if newest < crate::table::FLASH / 3 { FAST } else { SLOW })
+        }
+        if self.flash_ticking {
             return;
         }
+        let Some(mut wait) = next(self) else { return };
         self.flash_ticking = true;
+        self.notify_main(cx);
         cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_millis(66)).await;
+            cx.background_executor().timer(wait).await;
             let more = this.update(cx, |this, cx| {
                 this.notify_main(cx);
-                this.flash_ticking = fading(this);
-                this.flash_ticking
+                let more = next(this);
+                this.flash_ticking = more.is_some();
+                more
             });
-            if !matches!(more, Ok(true)) {
-                break;
+            match more {
+                Ok(Some(t)) => wait = t,
+                _ => break,
             }
         })
         .detach();
@@ -422,14 +450,12 @@ impl Yaqs {
         if self.shows_table() {
             let rows = self.rows.clone();
             let changes = self.live.changes.iter().map(|(a, ch)| (a.clone().into(), *ch)).collect();
-            self.table.update(cx, |t, cx| {
+            self.table.update(cx, |t, _| {
                 let d = t.delegate_mut();
                 d.rows = rows;
                 d.changes = changes;
-                cx.notify();
             });
         }
-        self.notify_main(cx);
     }
 
     /// Refreshes every panel: for changes the user made.
@@ -454,6 +480,7 @@ impl Yaqs {
         });
         self.table_view.update(cx, |v, _| v.row_height = height);
         self.refresh_rows(cx);
+        self.notify_main(cx);
         cx.notify();
     }
 
@@ -919,6 +946,7 @@ impl Focusable for Yaqs {
 impl Render for Yaqs {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.frames += 1;
+        self.place = Some(WindowPlace::of(window.window_bounds()));
         self.update_title(window);
         self.fit_table(cx);
         // Keys go to whatever has the focus; when that went away, back here.

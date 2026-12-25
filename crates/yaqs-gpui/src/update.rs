@@ -178,8 +178,16 @@ fn put_in_place(bytes: &[u8], install: Install) -> Result<Next, String> {
     let pkg = dir.path().join(format!("yaqs-update{ext}"));
     std::fs::write(&pkg, bytes).map_err(|e| e.to_string())?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let run = |args: &[&str]| std::process::Command::new("pkexec").args(args).arg(&pkg).status().is_ok_and(|s| s.success());
-    let done = if install == Install::Rpm { run(&["rpm", "-U", "--replacepkgs"]) } else { run(&["dpkg", "-i"]) };
+    // The package managers also bring in a library the package newly needs;
+    // plain rpm and dpkg would only refuse.
+    let has = |cmd: &str| std::process::Command::new(cmd).arg("--version").output().is_ok_and(|o| o.status.success());
+    let args: &[&str] = match (install, has("dnf"), has("apt-get")) {
+        (Install::Rpm, true, _) => &["dnf", "install", "-y"],
+        (Install::Rpm, false, _) => &["rpm", "-U", "--replacepkgs"],
+        (_, _, true) => &["apt-get", "install", "-y"],
+        _ => &["dpkg", "-i"],
+    };
+    let done = std::process::Command::new("pkexec").args(args).arg(&pkg).status().is_ok_and(|s| s.success());
     if done { Ok(Next::Restart(exe)) } else { Err("the package was not installed".into()) }
 }
 
