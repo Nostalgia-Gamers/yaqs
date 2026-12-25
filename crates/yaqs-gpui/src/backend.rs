@@ -61,7 +61,7 @@ impl Backend {
 
     /// Runs `fut` on the tokio runtime; the returned future can be awaited
     /// from GPUI's executor.
-    fn on_tokio<T: Send + 'static>(
+    pub fn on_tokio<T: Send + 'static>(
         &self,
         fut: impl Future<Output = Result<T, String>> + Send + 'static,
     ) -> impl Future<Output = Result<T, String>> + 'static {

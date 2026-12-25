@@ -1,16 +1,24 @@
-//! The main window: sidebar, toolbar, server table, players chart, detail
-//! panel and status bar. Ported from src/App.tsx and src/components/Sidebar.tsx,
-//! styled after the .app, .sidebar and .status rules in src/ui.css.
+//! The main window: its state, what changes it, the toolbar and the status
+//! bar. The panels are in sidebar.rs, table.rs, pages.rs, chart.rs and
+//! detail.rs; what floats over them in overlay.rs and dialogs.rs. Ported from
+//! src/App.tsx and the store actions in src/lib/store.ts.
 
+use crate::alerts;
 use crate::backend::{Backend, Batch};
 use crate::chart::ChartState;
 use crate::detail::DetailState;
-use crate::model::View;
-use crate::parts::{Kind, Panel, TableHost};
+use crate::dialogs::Dialog;
+use crate::i18n::{self, t};
 use crate::model::*;
-use crate::table::{DraggedServers, ServerTable};
+use crate::model::View;
+use crate::overlay::{choice, Anchors, Ask, Popup, TagBox, Toast};
+use crate::pages::{BrowseState, PageInputs};
+use crate::parts::{Kind, Panel, TableHost};
+use crate::paths::WindowPlace;
+use crate::table::ServerTable;
 use crate::theme::*;
-use crate::ui::{self, DISPLAY};
+use crate::ui;
+use crate::update;
 use futures::channel::mpsc;
 use futures::StreamExt;
 use gpui_kit::assets::IconName;
@@ -20,7 +28,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -29,90 +37,100 @@ use yaqs_core::poller::WatchItem;
 
 /// Seconds between player-list checks for buddies: a join can wait that long.
 const BUDDY_PLAYERS_EVERY: f64 = 10.;
+const UPDATE_EVERY: Duration = Duration::from_secs(6 * 3600);
+/// Below this width the detail panel covers the list instead of squeezing it.
+const NARROW: f32 = 1100.;
+
+pub type InputAndSub = (Entity<InputState>, Subscription);
 
 pub struct Yaqs {
     pub backend: Arc<Backend>,
     pub state: State,
-    state_path: PathBuf,
+    /// Goes up with every change to `state`; rows built before it are stale.
+    rev: u64,
+    dir: PathBuf,
+    save_due: bool,
+    /// Whether the last save worked.
+    pub storage_ok: bool,
     pub live: Live,
+    pub totals: Totals,
+    cache: RowCache,
+    pub rows: Vec<Rc<Row>>,
+    pub focus: FocusHandle,
+    pub window_active: bool,
+    title: String,
+
     table: Entity<TableState<ServerTable>>,
     table_view: Entity<TableHost>,
     sidebar_view: Entity<Panel>,
-    chart_view: Entity<Panel>,
+    pub chart_view: Entity<Panel>,
     detail_view: Entity<Panel>,
-    /// The table's width last frame; columns are laid out from it.
-    table_width: Rc<Cell<f32>>,
-    search: Entity<InputState>,
-    add: Entity<InputState>,
-    new_category: Entity<InputState>,
-    rule_filter: Entity<InputState>,
-    add_open: bool,
-    query: String,
+    pub main_view: Entity<Panel>,
+    /// The middle's width last frame; the table's columns and the wall's cards
+    /// are laid out from it.
+    pub main_width: Rc<Cell<f32>>,
+
+    pub search: Entity<InputState>,
+    pub new_category: Entity<InputState>,
+    /// Name boxes of the categories being edited; None when not editing.
+    pub cat_inputs: Option<HashMap<String, InputAndSub>>,
+    pub tag_inputs: HashMap<TagBox, InputAndSub>,
+    pub picking_tag: bool,
+    pub inputs: PageInputs,
+    pub browse: BrowseState,
+
+    pub query: String,
     pub selected: Option<String>,
-    checked: HashSet<String>,
+    pub checked: HashSet<String>,
+    /// Where a Shift-click range starts.
+    check_from: Option<String>,
     pub detail: Option<DetailState>,
     pub chart: ChartState,
-    notice: Option<(String, Instant)>,
+
+    pub anchors: Anchors,
+    pub popup: Option<Popup>,
+    pub popup_closed: Option<(SharedString, Instant)>,
+    pub dialog: Option<Dialog>,
+    pub ask: Option<Ask>,
+    pub toasts: Vec<Toast>,
+    pub next_toast: u64,
+    /// This session's alerts, newest first.
+    pub log: VecDeque<Toast>,
+
+    updating: bool,
+    /// A version whose install failed or was refused: not offered again by the
+    /// timer, so nobody gets a password prompt every six hours.
+    refused: Option<String>,
     watch_key: String,
-    rejected: usize,
+    rejected: Vec<String>,
     /// Renders since the last stats line (YAQS_STATS=1 prints one every 10 s).
-    pub frames: u64,
+    frames: u64,
     flash_ticking: bool,
     _tasks: Vec<Task<()>>,
     _subs: Vec<Subscription>,
 }
 
 impl Yaqs {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        backend: Arc<Backend>,
-        rx: mpsc::UnboundedReceiver<Batch>,
-        state: State,
-        state_path: PathBuf,
-        notice: Option<String>,
-        select: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let me = cx.entity().downgrade();
-        let mut delegate = ServerTable::new(me.clone());
+    pub fn new(backend: Arc<Backend>, rx: mpsc::UnboundedReceiver<Batch>, state: State, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let root = cx.entity();
+        let mut delegate = ServerTable::new(root.downgrade());
         delegate.set_columns(&state.settings.columns);
-        delegate.sort = (state.settings.sort.key, state.settings.sort.dir);
-        delegate.has_tags = state.servers.iter().any(|s| !s.tags.is_empty());
         let table = cx.new(|cx| {
             TableState::new(delegate, window, cx).row_selectable(false).col_selectable(false).col_movable(false).col_resizable(false).sortable(false)
         });
-        let root = cx.entity();
-        let row_height = if state.settings.density == "comfortable" { 36. } else { 28. };
-        let table_view = cx.new(|_| TableHost { table: table.clone(), row_height });
-        let sidebar_view = cx.new(|cx| Panel::new(&root, Kind::Sidebar, cx));
-        let chart_view = cx.new(|cx| Panel::new(&root, Kind::Chart, cx));
-        let detail_view = cx.new(|cx| Panel::new(&root, Kind::Detail, cx));
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search servers, maps, players"));
-        let add = cx.new(|cx| InputState::new(window, cx).placeholder("ip:port, a hostname, or an IP to scan"));
-        let new_category = cx.new(|cx| InputState::new(window, cx).placeholder("New category"));
-        let rule_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter cvars"));
+        let table_view = cx.new(|_| TableHost { table: table.clone(), row_height: 28. });
+        let mut panel = |kind| cx.new(|cx| Panel::new(&root, kind, cx));
+        let (sidebar_view, chart_view, detail_view, main_view) = (panel(Kind::Sidebar), panel(Kind::Chart), panel(Kind::Detail), panel(Kind::Main));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(t().search_placeholder));
+        let new_category = cx.new(|cx| InputState::new(window, cx).placeholder(t().sb_new_category));
+        let inputs = PageInputs::new(window, cx);
 
         let subs = vec![
-            cx.subscribe(&rule_filter, |_, _, ev: &InputEvent, cx| {
-                if let InputEvent::Change = ev {
-                    cx.notify();
-                }
-            }),
             cx.subscribe(&search, |this, input, ev: &InputEvent, cx| {
                 if let InputEvent::Change = ev {
                     this.query = input.read(cx).value().to_string();
                     this.sync_watch();
-                    this.refresh(cx);
-                }
-            }),
-            cx.subscribe_in(&add, window, |this, input, ev: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = ev {
-                    let text = input.read(cx).value().trim().to_string();
-                    if !text.is_empty() {
-                        input.update(cx, |s, cx| s.set_value("", window, cx));
-                        this.add_servers(text, cx);
-                    }
+                    this.touch(cx);
                 }
             }),
             cx.subscribe_in(&new_category, window, |this, input, ev: &InputEvent, window, cx| {
@@ -120,13 +138,13 @@ impl Yaqs {
                     let name = input.read(cx).value().trim().to_string();
                     if !name.is_empty() {
                         input.update(cx, |s, cx| s.set_value("", window, cx));
-                        let id = uid();
-                        let color = SWATCHES[this.state.categories.len() % SWATCHES.len()].to_string();
-                        this.state.categories.push(Category { id: id.clone(), name, color });
+                        let id = this.state.create_category(&name);
                         this.set_view(View::Category { id }, cx);
                     }
                 }
             }),
+            cx.observe_window_activation(window, |this, window, _| this.window_active = window.is_window_active()),
+            cx.observe_window_bounds(window, |this, window, cx| this.remember_place(window, cx)),
         ];
 
         // Live results: the poller flushes every 200 ms.
@@ -144,13 +162,14 @@ impl Yaqs {
         // Every 5 s like useNow(): "updated 3s ago" and the chart.
         let tick = cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_secs(5)).await;
-            if this
-                .update(cx, |this, cx| {
-                    this.refresh_chart(false);
-                    cx.notify();
-                })
-                .is_err()
-            {
+            let alive = this.update(cx, |this, cx| {
+                this.refresh_chart(false);
+                if this.state.settings.columns.iter().any(|c| c == "updated") {
+                    this.table_view.update(cx, |_, cx| cx.notify());
+                }
+                cx.notify();
+            });
+            if alive.is_err() {
                 break;
             }
         });
@@ -158,73 +177,227 @@ impl Yaqs {
         let mut app = Yaqs {
             backend,
             state,
-            state_path,
+            rev: 1,
+            dir,
+            save_due: false,
+            storage_ok: true,
             live: Live::default(),
+            totals: Totals::default(),
+            cache: RowCache::default(),
+            rows: vec![],
+            focus: cx.focus_handle(),
+            window_active: window.is_window_active(),
+            title: String::new(),
             table,
             table_view,
             sidebar_view,
             chart_view,
             detail_view,
-            table_width: Rc::new(Cell::new(0.)),
+            main_view,
+            main_width: Rc::new(Cell::new(0.)),
             search,
-            add,
             new_category,
-            rule_filter,
-            add_open: false,
+            cat_inputs: None,
+            tag_inputs: HashMap::new(),
+            picking_tag: false,
+            inputs,
+            browse: BrowseState::default(),
             query: String::new(),
             selected: None,
             checked: HashSet::new(),
+            check_from: None,
             detail: None,
             chart: ChartState::default(),
-            notice: notice.map(|n| (n, Instant::now())),
+            anchors: Anchors::default(),
+            popup: None,
+            popup_closed: None,
+            dialog: None,
+            ask: None,
+            toasts: vec![],
+            next_toast: 0,
+            log: VecDeque::new(),
+            updating: false,
+            refused: None,
             watch_key: String::new(),
-            rejected: 0,
+            rejected: vec![],
             frames: 0,
             flash_ticking: false,
             _tasks: vec![updates, tick],
             _subs: subs,
         };
         if std::env::var_os("YAQS_STATS").is_some() {
-            let stats = cx.spawn(async move |this, cx| loop {
+            app._tasks.push(cx.spawn(async move |this, cx| loop {
                 cx.background_executor().timer(Duration::from_secs(10)).await;
                 let Ok(()) = this.update(cx, |this, _| {
                     let panels = crate::parts::PANEL_RENDERS.swap(0, std::sync::atomic::Ordering::Relaxed);
                     eprintln!("root {:.1} renders/s, panels {:.1} renders/s", this.frames as f32 / 10., panels as f32 / 10.);
                     this.frames = 0;
                 }) else { break };
-            });
-            app._tasks.push(stats);
+            }));
         }
+        app.backend.limiter.set_rate(app.state.settings.query_rate.clamp(0., 1000.));
+        app.focus.focus(window, cx);
         app.sync_watch();
         app.refresh_chart(true);
-        app.refresh(cx);
-        if select.is_some() {
-            app.select(select, cx);
-        }
+        app.touch(cx);
         app
     }
 
-    pub fn rule_filter(&self) -> &Entity<InputState> {
-        &self.rule_filter
+    /// Looks for updates shortly after start and every few hours.
+    pub fn start_updater(&mut self, cx: &mut Context<Self>) {
+        self._tasks.push(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(3)).await; // let the window settle first
+            loop {
+                let Ok(check) = this.update(cx, |this, cx| this.update_now(false, cx)) else { break };
+                check.await;
+                cx.background_executor().timer(UPDATE_EVERY).await;
+            }
+        }));
     }
 
-    pub fn rule_filter_text(&self, cx: &App) -> String {
-        self.rule_filter.read(cx).value().to_string()
+    /// Checks the channel and installs a newer version.
+    pub fn update_now(&mut self, asked: bool, cx: &mut Context<Self>) -> Task<UpdateOutcome> {
+        if self.updating {
+            return Task::ready(UpdateOutcome::Installing);
+        }
+        self.updating = true;
+        let backend = self.backend.clone();
+        let channel = update::channel_for(&self.state.settings.update_channel);
+        cx.spawn(async move |this, cx| {
+            let done = |out: UpdateOutcome, cx: &mut AsyncApp| {
+                let _ = this.update(cx, |this, _| this.updating = false);
+                out
+            };
+            let kind = cx.background_executor().spawn(async { update::Install::detect() }).await;
+            if kind == update::Install::Unknown && !asked {
+                return done(UpdateOutcome::Latest, cx); // a development build
+            }
+            let (version, asset) = match backend.on_tokio(update::check(channel, kind)).await {
+                Ok(Some(found)) => found,
+                Ok(None) => return done(UpdateOutcome::Latest, cx),
+                Err(e) => {
+                    eprintln!("update check failed: {e}"); // offline or GitHub down: try again later
+                    return done(UpdateOutcome::Failed, cx);
+                }
+            };
+            let go = this.update(cx, |this, cx| {
+                let go = asked || this.refused.as_ref() != Some(&version);
+                if go {
+                    this.toast((t().up_installing)(&version), t().up_restart, cx);
+                }
+                go
+            });
+            if !matches!(go, Ok(true)) {
+                return done(UpdateOutcome::Latest, cx);
+            }
+            match backend.on_tokio(update::install(asset, kind)).await {
+                Ok(next) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.flush();
+                        match next {
+                            update::Next::Restart(path) => {
+                                cx.set_restart_path(path);
+                                cx.restart();
+                            }
+                            update::Next::Quit => cx.quit(),
+                        }
+                    });
+                    UpdateOutcome::Installing
+                }
+                Err(e) => {
+                    eprintln!("update failed: {e}");
+                    let _ = this.update(cx, |this, _| this.refused = Some(version));
+                    done(UpdateOutcome::Failed, cx)
+                }
+            }
+        })
     }
 
-    pub fn save(&self) {
-        self.state.save(&self.state_path);
+    // Saving
+
+    /// Call after changing `state`: saves it soon and refreshes everything.
+    pub fn changed(&mut self, cx: &mut Context<Self>) {
+        self.rev += 1;
+        self.sync_watch();
+        self.refresh_chart(false);
+        self.touch(cx);
+        if !self.save_due {
+            self.save_due = true;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(300)).await;
+                let _ = this.update(cx, |this, cx| {
+                    let was = this.storage_ok;
+                    this.flush();
+                    if was != this.storage_ok {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
+    /// Writes a pending save now.
+    pub fn flush(&mut self) {
+        if std::mem::take(&mut self.save_due) {
+            let saved = self.state.save(&self.dir.join("state.json"));
+            self.storage_ok = saved.is_ok();
+            if let Err(e) = saved {
+                eprintln!("can't save the list: {e}");
+            }
+        }
+    }
+
+    fn remember_place(&mut self, window: &Window, _: &mut Context<Self>) {
+        WindowPlace::of(window.window_bounds()).save(&self.dir);
+    }
+
+    // Live data
+
+    /// Takes in results and wakes only the panels whose numbers changed.
     fn apply(&mut self, batch: Batch, cx: &mut Context<Self>) {
-        self.live.apply(batch);
-        self.refresh(cx);
+        let events = self.live.apply(batch);
+        let mut fired = vec![];
+        let mut selected = false;
+        for (prev, next) in &events {
+            fired.extend(alerts::check(&self.state, prev.as_ref(), next));
+            selected |= self.selected.as_ref() == Some(&next.addr);
+        }
+        for e in fired {
+            self.fire(e, cx);
+        }
+        let totals = Totals::count(&self.state, &self.live);
+        if totals != self.totals {
+            self.totals = totals;
+            self.sidebar_view.update(cx, |_, cx| cx.notify());
+            self.chart_view.update(cx, |_, cx| cx.notify());
+        }
+        if selected {
+            self.detail_view.update(cx, |_, cx| cx.notify());
+        }
+        if matches!(self.state.view, View::Browse { .. }) {
+            self.browse_sort();
+        }
+        self.refresh_rows(cx);
         self.flash_ticker(cx);
     }
 
-    /// While a row flash fades, wakes only the table about 15 times a second.
+    /// Whether the middle shows the server table (and not a wall or a page).
+    fn shows_table(&self) -> bool {
+        self.state.view.is_list() && !self.state.wall && !self.state.servers.is_empty()
+    }
+
+    fn notify_main(&self, cx: &mut Context<Self>) {
+        if self.shows_table() {
+            self.table_view.update(cx, |_, cx| cx.notify());
+        } else {
+            self.main_view.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    /// While a flash fades, wakes only the table or wall about 15 times a second.
     fn flash_ticker(&mut self, cx: &mut Context<Self>) {
-        let fading = |this: &Self| this.live.changes.values().any(|(at, _)| at.elapsed() < crate::table::FLASH);
+        let fading = |this: &Self| this.state.view.is_list() && this.live.changes.values().any(|(at, _)| at.elapsed() < crate::table::FLASH);
         if self.flash_ticking || !fading(self) {
             return;
         }
@@ -232,10 +405,9 @@ impl Yaqs {
         cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_millis(66)).await;
             let more = this.update(cx, |this, cx| {
-                this.table_view.update(cx, |_, cx| cx.notify());
-                let more = fading(this);
-                this.flash_ticking = more;
-                more
+                this.notify_main(cx);
+                this.flash_ticking = fading(this);
+                this.flash_ticking
             });
             if !matches!(more, Ok(true)) {
                 break;
@@ -244,44 +416,51 @@ impl Yaqs {
         .detach();
     }
 
-    /// Rebuilds the rows and hands them to the table.
-    pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        let rows = build_rows(&self.state, &self.live, &self.query);
+    /// Rebuilds the rows and hands them to whatever shows them.
+    fn refresh_rows(&mut self, cx: &mut Context<Self>) {
+        self.rows = if self.state.view.is_list() { self.cache.build(&self.state, self.rev, &self.live, &self.query) } else { vec![] };
+        if self.shows_table() {
+            let rows = self.rows.clone();
+            let changes = self.live.changes.iter().map(|(a, ch)| (a.clone().into(), *ch)).collect();
+            self.table.update(cx, |t, cx| {
+                let d = t.delegate_mut();
+                d.rows = rows;
+                d.changes = changes;
+                cx.notify();
+            });
+        }
+        self.notify_main(cx);
+    }
+
+    /// Refreshes every panel: for changes the user made.
+    pub fn touch(&mut self, cx: &mut Context<Self>) {
+        self.totals = Totals::count(&self.state, &self.live);
+        self.checked.retain(|a| self.state.server(a).is_some());
         let selected: Option<SharedString> = self.selected.clone().map(Into::into);
         let checked: HashSet<SharedString> = self.checked.iter().map(|a| a.clone().into()).collect();
-        let sort = (self.state.settings.sort.key, self.state.settings.sort.dir);
+        let st = &self.state.settings;
+        let sort = (st.sort.key, st.sort.dir);
         let has_tags = self.state.servers.iter().any(|s| !s.tags.is_empty());
+        let columns = st.columns.clone();
+        let height = if st.density == "comfortable" { 36. } else { 28. };
         self.table.update(cx, |t, cx| {
             let d = t.delegate_mut();
-            d.rows = rows;
             d.selected = selected;
             d.checked = checked;
             d.sort = sort;
-            if d.has_tags != has_tags {
-                d.has_tags = has_tags;
-                t.refresh(cx);
-            }
-            cx.notify();
+            d.has_tags = has_tags;
+            d.set_columns(&columns);
+            t.refresh(cx);
         });
-        self.table_view.update(cx, |_, cx| cx.notify());
+        self.table_view.update(cx, |v, _| v.row_height = height);
+        self.refresh_rows(cx);
         cx.notify();
     }
 
-    fn set_table_width(&mut self, w: f32, cx: &mut Context<Self>) {
-        self.table.update(cx, |t, cx| {
-            if (t.delegate().width - w).abs() >= 1. {
-                t.delegate_mut().width = w;
-                t.refresh(cx);
-                cx.notify();
-            }
-        });
-        self.table_view.update(cx, |_, cx| cx.notify());
-    }
-
     /// Tells the poller what to watch: every saved server at the chosen
-    /// interval, the selected one every second with its players. Player lists
-    /// for the rest only while searching (it matches player names) or when
-    /// there are buddies to spot. Same rules as src/lib/live.ts.
+    /// interval, the selected one every second with its players, and the first
+    /// browse results. Player lists for the rest only while searching (it
+    /// matches player names) or when there are buddies to spot.
     pub fn sync_watch(&mut self) {
         let iv = self.state.settings.interval;
         let players = if !self.query.trim().is_empty() {
@@ -295,26 +474,70 @@ impl Yaqs {
         if let Some(a) = &self.selected {
             items.push(WatchItem { addr: a.clone(), interval: 1., players: Some(0.) });
         }
+        if matches!(self.state.view, View::Browse { .. }) {
+            items.extend(self.browse.live_addrs().map(|a| WatchItem { addr: a.to_string(), interval: iv.max(5.), players: None }));
+        }
         let key = format!("{iv}|{players:?}|{:?}|{}", self.selected, items.iter().map(|i| i.addr.as_str()).collect::<Vec<_>>().join(","));
         if key == self.watch_key {
             return;
         }
         self.watch_key = key;
         let watched: HashSet<String> = items.iter().map(|i| i.addr.clone()).collect();
-        self.rejected = self.backend.poller.set_watch(items).len();
-        // Forget results for servers nobody watches any more.
-        self.live.results.retain(|a, _| watched.contains(a));
+        self.rejected = self.backend.poller.set_watch(items);
+        self.live.forget_unwatched(&watched);
+    }
+
+    // What the user does
+
+    pub fn set_view(&mut self, view: View, cx: &mut Context<Self>) {
+        self.state.view = view;
+        self.checked.clear();
+        self.check_from = None;
+        self.changed(cx);
+    }
+
+    pub fn set_language(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.settings.lang = id.into();
+        i18n::set_lang(id);
+        self.search.update(cx, |s, cx| s.set_placeholder(t().search_placeholder, window, cx));
+        self.new_category.update(cx, |s, cx| s.set_placeholder(t().sb_new_category, window, cx));
+        self.inputs.relabel(window, cx);
+        if let Some(Dialog::Settings(d)) = &self.dialog {
+            d.relabel(window, cx);
+        }
+        // These are rebuilt, in the new language, when next shown.
+        self.tag_inputs.clear();
+        if let Some(d) = &mut self.detail {
+            d.forget_inputs();
+        }
+        self.changed(cx);
     }
 
     pub fn set_sort(&mut self, key: SortKey, dir: i8, cx: &mut Context<Self>) {
         self.state.settings.sort = Sort { key, dir };
-        self.save();
-        self.refresh(cx);
+        self.changed(cx);
     }
 
     /// A click selects the row, or closes the detail when it was selected.
-    pub fn click_row(&mut self, addr: String, cx: &mut Context<Self>) {
-        let next = if self.selected.as_deref() == Some(addr.as_str()) { None } else { Some(addr) };
+    /// Ctrl checks it; Shift checks everything since the last click.
+    pub fn click_row(&mut self, addr: String, keys: Modifiers, cx: &mut Context<Self>) {
+        if let (true, Some(from)) = (keys.shift, &self.check_from) {
+            let at = |a: &str| self.rows.iter().position(|r| r.addr == a);
+            if let (Some(i), Some(j)) = (at(from), at(&addr)) {
+                self.checked.extend(self.rows[i.min(j)..=i.max(j)].iter().map(|r| r.addr.to_string()));
+                return self.touch(cx);
+            }
+        }
+        self.check_from = Some(addr.clone());
+        if keys.secondary() || keys.platform {
+            self.toggle_checked(&addr, cx);
+        } else {
+            self.toggle_selected(addr, cx);
+        }
+    }
+
+    pub fn toggle_selected(&mut self, addr: String, cx: &mut Context<Self>) {
+        let next = (self.selected.as_ref() != Some(&addr)).then_some(addr);
         self.select(next, cx);
     }
 
@@ -322,112 +545,99 @@ impl Yaqs {
         if !self.checked.remove(addr) {
             self.checked.insert(addr.to_string());
         }
-        self.refresh(cx);
+        self.touch(cx);
     }
 
     pub fn check_all(&mut self, on: bool, cx: &mut Context<Self>) {
         self.checked.clear();
         if on {
-            self.checked.extend(build_rows(&self.state, &self.live, &self.query).into_iter().map(|r| r.addr.to_string()));
+            self.checked.extend(self.rows.iter().map(|r| r.addr.to_string()));
         }
-        self.refresh(cx);
+        self.touch(cx);
     }
 
-    pub fn toggle_favorite(&mut self, addrs: &[String], cx: &mut Context<Self>) {
-        let on = !addrs.iter().all(|a| self.state.servers.iter().any(|s| &s.addr == a && s.favorite));
-        for s in self.state.servers.iter_mut().filter(|s| addrs.contains(&s.addr)) {
-            s.favorite = on;
+    /// The checked servers, in list order.
+    pub fn checked_list(&self) -> Vec<String> {
+        self.state.servers.iter().filter(|s| self.checked.contains(&s.addr)).map(|s| s.addr.clone()).collect()
+    }
+
+    /// Sets the favorite flag, or flips each server's when `on` is None.
+    pub fn set_favorite(&mut self, addrs: &[String], on: Option<bool>, cx: &mut Context<Self>) {
+        self.state.set_favorite(addrs, on);
+        self.changed(cx);
+    }
+
+    pub fn move_to_category(&mut self, addrs: &[String], cat: Option<String>, cx: &mut Context<Self>) {
+        self.state.move_to_category(addrs, cat);
+        self.changed(cx);
+    }
+
+    pub fn add_tag(&mut self, addrs: &[String], tag: &str, cx: &mut Context<Self>) {
+        self.state.add_tag(addrs, tag);
+        self.changed(cx);
+    }
+
+    pub fn remove_servers(&mut self, addrs: &[String], cx: &mut Context<Self>) {
+        self.state.remove_servers(addrs);
+        if self.selected.as_ref().is_some_and(|s| addrs.contains(s)) {
+            self.select(None, cx);
         }
-        self.save();
-        self.refresh(cx);
+        self.changed(cx);
     }
 
-    fn set_favorite(&mut self, addrs: &[String], cx: &mut Context<Self>) {
-        for s in self.state.servers.iter_mut().filter(|s| addrs.contains(&s.addr)) {
-            s.favorite = true;
+    // Export and import
+
+    /// Saves the list to the Downloads folder; returns a message for the user.
+    pub fn export_list(&self) -> String {
+        let dir = dirs::download_dir().filter(|d| d.is_dir()).or_else(dirs::home_dir).unwrap_or_else(|| self.dir.clone());
+        match write_export(&dir, &self.state.export_pack()) {
+            Ok(()) => t().st_exported.into(),
+            Err(e) => e.to_string(),
         }
-        self.save();
-        self.refresh(cx);
     }
 
-    fn move_to_category(&mut self, addrs: &[String], cat: Option<String>, cx: &mut Context<Self>) {
-        for s in self.state.servers.iter_mut().filter(|s| addrs.contains(&s.addr)) {
-            s.category = cat.clone();
-        }
-        self.toast(format!("Moved {} server{}", addrs.len(), if addrs.len() == 1 { "" } else { "s" }));
-        self.save();
-        self.refresh_chart(true);
-        self.refresh(cx);
-    }
-
-    fn add_tag(&mut self, addrs: &[String], tag: &str, cx: &mut Context<Self>) {
-        for s in self.state.servers.iter_mut().filter(|s| addrs.contains(&s.addr)) {
-            if !s.tags.iter().any(|t| t == tag) {
-                s.tags.push(tag.to_string());
-            }
-        }
-        self.save();
-        self.refresh(cx);
-    }
-
-    fn set_view(&mut self, view: View, cx: &mut Context<Self>) {
-        self.state.view = view;
-        self.checked.clear();
-        self.save();
-        self.refresh_chart(true);
-        self.refresh(cx);
-    }
-
-    fn toast(&mut self, msg: impl Into<String>) {
-        self.notice = Some((msg.into(), Instant::now()));
-    }
-
-    fn not_in_spike(&mut self, what: &str, cx: &mut Context<Self>) {
-        self.toast(format!("{what} isn't part of the GPUI spike yet."));
-        cx.notify();
-    }
-
-    /// Resolves what was typed (ip:port, hostname, or an IP to scan) and adds
-    /// what answered to the category on screen, or the first one.
-    fn add_servers(&mut self, text: String, cx: &mut Context<Self>) {
-        let fut = self.backend.discover(text.clone());
-        self.toast(format!("Looking up {text}…"));
-        cx.spawn(async move |this, cx| {
-            let res = fut.await;
-            let _ = this.update(cx, |this, cx| {
-                let msg = match res {
-                    Err(e) => e,
-                    Ok(d) if d.servers.is_empty() => d.error.unwrap_or_else(|| format!("No servers answered at {text}")),
-                    Ok(d) => {
-                        let category = match &this.state.view {
-                            View::Category { id } => Some(id.clone()),
-                            _ => this.state.categories.first().map(|c| c.id.clone()),
-                        };
-                        let mut added = 0;
-                        for r in d.servers {
-                            if this.state.servers.iter().any(|s| s.addr == r.addr) {
-                                continue;
-                            }
-                            this.state.servers.push(SavedServer {
-                                addr: r.addr.clone(),
-                                host: d.host.clone(),
-                                category: category.clone(),
-                                added_at: yaqs_core::poller::now_ms() as f64,
-                                ..Default::default()
-                            });
-                            added += 1;
-                        }
-                        this.save();
-                        this.sync_watch();
-                        this.refresh(cx);
-                        format!("Added {added} server{}", if added == 1 { "" } else { "s" })
-                    }
-                };
-                this.toast(msg);
-                cx.notify();
+    /// Asks for a pack file and loads it.
+    pub fn import_list(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some(t().st_import.into()) });
+        cx.spawn_in(window, async move |this, cx| {
+            let path = match picked.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                Ok(Err(e)) => {
+                    let _ = this.update(cx, |this, cx| this.say_import(e.to_string(), cx));
+                    None
+                }
+                _ => None,
+            };
+            let Some(path) = path else { return };
+            let read = std::fs::read_to_string(&path);
+            let _ = this.update_in(cx, |this, window, cx| match read {
+                Err(e) => this.say_import(e.to_string(), cx),
+                Ok(text) if replace => this.confirm(t().st_confirm_replace, t().st_import, window, cx, move |this, _, cx| this.load_pack(&text, true, cx)),
+                Ok(text) => this.load_pack(&text, false, cx),
             });
         })
         .detach();
+    }
+
+    pub fn load_pack(&mut self, text: &str, replace: bool, cx: &mut Context<Self>) {
+        let t = t();
+        let msg = match self.state.import_pack(text.trim_start_matches('\u{feff}'), replace) {
+            Ok(n) => (if replace { t.st_loaded } else { t.st_imported })(n),
+            Err(ImportError::NotJson) => t.st_bad_json.into(),
+            Err(ImportError::NotYaqs) => t.st_not_export.into(),
+        };
+        self.say_import(msg, cx);
+        self.changed(cx);
+    }
+
+    /// Says how an import went: in Settings if that's where it started.
+    fn say_import(&mut self, msg: String, cx: &mut Context<Self>) {
+        if let Some(Dialog::Settings(s)) = &mut self.dialog {
+            s.message = msg;
+            cx.notify();
+        } else {
+            self.toast(msg, "", cx);
+        }
     }
 
     /// Every saved server of the current view, whatever search or filters hide.
@@ -438,234 +648,81 @@ impl Yaqs {
     pub fn empty_text(&self) -> String {
         let st = &self.state.settings;
         if !self.query.is_empty() {
-            format!("No servers match \"{}\".", self.query)
+            (t().empty_query)(&self.query)
         } else if st.hide_empty || st.hide_offline || st.hide_full {
-            "Every server here is hidden by the filters above.".into()
+            t().empty_filtered.into()
         } else {
-            "No servers in this view yet. Drag servers here from another view, or add some.".into()
+            t().empty_view.into()
         }
     }
 
-    fn stats(&self, filter: impl Fn(&SavedServer) -> bool) -> (usize, u32) {
-        let mut n = 0;
-        let mut players = 0;
-        for s in self.state.servers.iter().filter(|s| filter(s)) {
-            n += 1;
-            players += self.live.humans(&s.addr).unwrap_or(0);
+    // Keyboard
+
+    /// Escape closes what's on top; arrows move the selection, Space checks.
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = ev.keystroke.key.as_str();
+        if self.popup.is_some() {
+            if self.popup_key(key, window, cx) {
+                cx.stop_propagation();
+            }
+            return;
         }
-        (n, players)
+        let typing = window.context_stack().iter().any(|k| k.contains("Input"));
+        if self.ask.is_some() {
+            match key {
+                "escape" => self.answer(false, window, cx),
+                "enter" if self.focus.is_focused(window) => self.answer(true, window, cx),
+                _ => {}
+            }
+            return;
+        }
+        if self.dialog.is_some() {
+            if key == "escape" {
+                self.close_dialog(cx);
+            }
+            return;
+        }
+        if typing || !self.shows_table() || self.rows.is_empty() {
+            return;
+        }
+        match key {
+            "up" | "down" => {
+                let at = self.selected.as_ref().and_then(|a| self.rows.iter().position(|r| r.addr == a.as_str()));
+                let last = self.rows.len() - 1;
+                let next = match (at, key) {
+                    (None, _) => 0,
+                    (Some(i), "down") => (i + 1).min(last),
+                    (Some(i), _) => i.saturating_sub(1),
+                };
+                self.table.update(cx, |t, cx| t.scroll_to_row(next, cx));
+                self.select(Some(self.rows[next].addr.to_string()), cx);
+                cx.stop_propagation();
+            }
+            "escape" => {
+                self.checked.clear();
+                self.select(None, cx);
+                self.touch(cx);
+            }
+            "space" if self.focus.is_focused(window) => {
+                if let Some(a) = self.selected.clone() {
+                    self.toggle_checked(&a, cx);
+                }
+            }
+            _ => {}
+        }
     }
 
-    pub fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (total, total_players) = self.stats(|_| true);
-        let (favs, _) = self.stats(|s| s.favorite);
-        let (uncat, _) = self.stats(|s| s.category.is_none());
-        let view = self.state.view.clone();
-
-        // .sidebar .item
-        let item = |id: SharedString, label: AnyElement, active: bool| {
-            h_flex()
-                .id(id)
-                .relative()
-                .w_full()
-                .h(px(30.))
-                .px(px(8.))
-                .gap(px(8.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(c(BG_SUNK).opacity(0.))
-                .cursor_pointer()
-                .when(active, |d| {
-                    d.bg(c(SELECT))
-                        .text_color(c(WHITE))
-                        .child(div().absolute().left(px(-1.)).top(px(-1.)).bottom(px(-1.)).w(px(3.)).rounded_l(px(8.)).bg(c(BLUE)))
-                })
-                .when(!active, |d| d.hover(|s| s.bg(c(BG))))
-                .child(label)
-        };
-        let label = |s: SharedString| div().flex_1().min_w_0().truncate().child(s).into_any_element();
-        let n = |v: usize, active: bool| div().text_size(px(12.5)).text_color(if active { c(WHITE).opacity(0.8) } else { c(FAINT) }).child(v.to_string());
-        let players_badge = |p: u32, active: bool| {
-            div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(if active { c(WHITE) } else { c(ACCENT) }).child(p.to_string())
-        };
-        let bar = |color: Hsla| div().w(px(4.)).h(px(16.)).flex_none().rounded(px(2.)).bg(color);
-        let drop_style = |s: StyleRefinement, _: &DraggedServers, _: &mut Window, _: &mut App| s.border_color(c(ACCENT)).bg(c(BG));
-        // .sidebar .head
-        let head = |text: &'static str| {
-            h_flex()
-                .justify_between()
-                .px(px(8.))
-                .pt(px(6.))
-                .pb(px(4.))
-                .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(c(FAINT))
-                .child(text)
-        };
-        let group = || v_flex().mt(px(10.));
-
-        let mut cats = group().child(head("Categories").child(
-            h_flex()
-                .id("edit-cats")
-                .h(px(22.))
-                .px(px(8.))
-                .rounded_full()
-                .border_1()
-                .border_color(c(LINE).opacity(0.))
-                .text_size(px(12.5))
-                .text_color(c(TEXT))
-                .cursor_pointer()
-                .hover(|s| s.bg(c(BG)).border_color(c(LINE)))
-                .child("Edit")
-                .on_click(cx.listener(|this, _, _, cx| this.not_in_spike("Editing categories", cx))),
-        ));
-        for cat in self.state.categories.clone() {
-            let (count, players) = self.stats(|s| s.category.as_deref() == Some(cat.id.as_str()));
-            let v = View::Category { id: cat.id.clone() };
-            let active = view == v;
-            let id = cat.id.clone();
-            cats = cats.child(
-                item(format!("cat-{}", cat.id).into(), bar(hex(&cat.color)).into_any_element(), active)
-                    .child(label(cat.name.clone().into()))
-                    .when(players > 0, |d| d.child(players_badge(players, active)))
-                    .child(n(count, active))
-                    .drag_over::<DraggedServers>(drop_style)
-                    .on_drop(cx.listener(move |this, d: &DraggedServers, _, cx| this.move_to_category(&d.0, Some(id.clone()), cx)))
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_view(v.clone(), cx))),
-            );
-        }
-        if uncat > 0 {
-            let active = view == View::Uncategorized;
-            cats = cats.child(
-                item("uncat".into(), bar(c(FAINT)).into_any_element(), active)
-                    .child(div().flex_1().text_color(c(DIM)).child("Uncategorized"))
-                    .child(n(uncat, active))
-                    .drag_over::<DraggedServers>(drop_style)
-                    .on_drop(cx.listener(|this, d: &DraggedServers, _, cx| this.move_to_category(&d.0, None, cx)))
-                    .on_click(cx.listener(|this, _, _, cx| this.set_view(View::Uncategorized, cx))),
-            );
-        }
-        cats = cats.child(div().pt(px(4.)).pl(px(2.)).child(ui::input(&self.new_category).h(px(28.))));
-
-        let tags = h_flex().flex_wrap().gap(px(6.)).px(px(8.)).py(px(4.)).children(self.state.tags.clone().into_iter().map(|t| {
-            let active = view == View::Tag { name: t.name.clone() };
-            let name = t.name.clone();
-            let name2 = t.name.clone();
-            div()
-                .id(SharedString::from(format!("tag-{}", t.name)))
-                .rounded_full()
-                .border_1()
-                .border_color(c(BG_SUNK).opacity(0.))
-                .when(active, |d| d.border_2().border_color(c(TEXT)))
-                .cursor_pointer()
-                .child(ui::chip(t.name.clone(), hex(&t.color)))
-                .drag_over::<DraggedServers>(|s, _, _, _| s.border_color(c(ACCENT)))
-                .on_drop(cx.listener(move |this, d: &DraggedServers, _, cx| this.add_tag(&d.0, &name2, cx)))
-                .on_click(cx.listener(move |this, _, _, cx| this.set_view(View::Tag { name: name.clone() }, cx)))
-        }));
-
-        let simple = |id: &'static str, text: &'static str, what: &'static str| {
-            item(id.into(), label(text.into()), false).on_click(cx.listener(move |this, _, _, cx| this.not_in_spike(what, cx)))
-        };
-
-        v_flex()
-            .id("sidebar")
-            .w(px(236.))
-            .flex_none()
-            .h_full()
-            .overflow_y_scroll()
-            .pt(px(12.))
-            .px(px(8.))
-            .pb(px(24.))
-            .bg(c(BG_SUNK))
-            .border_r_1()
-            .border_color(c(LINE))
-            .child(
-                // .brand
-                h_flex()
-                    .gap(px(10.))
-                    .pt(px(4.))
-                    .px(px(8.))
-                    .pb(px(14.))
-                    .child(
-                        div()
-                            .size(px(34.))
-                            .flex_none()
-                            .rounded(px(9.))
-                            .bg(ui::grad())
-                            .shadow(vec![BoxShadow {
-                                color: c(BLUE).opacity(0.8),
-                                offset: point(px(0.), px(8.)),
-                                blur_radius: px(24.),
-                                spread_radius: px(-10.),
-                inset: false,
-                            }])
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .font_family(DISPLAY)
-                            .text_size(px(22.))
-                            .font_weight(FontWeight::EXTRA_BOLD)
-                            .text_color(c(WHITE))
-                            .child("Y"),
-                    )
-                    .child(
-                        v_flex()
-                            .child(
-                                div()
-                                    .font_family(DISPLAY)
-                                    .text_size(px(21.))
-                                    .line_height(relative(1.1))
-                                    .font_weight(FontWeight::EXTRA_BOLD)
-                                    .text_color(c(WHITE))
-                                    .child("YAQS"),
-                            )
-                            .child(div().text_size(px(12.5)).text_color(c(DIM)).child(format!(
-                                "{total_players} playing on {total} {}",
-                                if total == 1 { "server" } else { "servers" }
-                            ))),
-                    ),
-            )
-            .child(
-                group()
-                    .child(
-                        item("all".into(), label("All servers".into()), view == View::All)
-                            .child(n(total, view == View::All))
-                            .on_click(cx.listener(|this, _, _, cx| this.set_view(View::All, cx))),
-                    )
-                    .child(
-                        item("favs".into(), label("★ Favorites".into()), view == View::Favorites)
-                            .child(n(favs, view == View::Favorites))
-                            .drag_over::<DraggedServers>(drop_style)
-                            .on_drop(cx.listener(|this, d: &DraggedServers, _, cx| this.set_favorite(&d.0, cx)))
-                            .on_click(cx.listener(|this, _, _, cx| this.set_view(View::Favorites, cx))),
-                    ),
-            )
-            .child(cats)
-            .when(!self.state.tags.is_empty(), |d| d.child(group().child(head("Tags")).child(tags)))
-            .child(group().child(head("Find servers")).child(simple("browse", "Browse master list", "Browsing the master list")))
-            .child(
-                group()
-                    .child(head("Watch"))
-                    .child(simple("buddies", "Buddies", "Buddies"))
-                    .child(simple("alerts", "Alerts", "Alerts")),
-            )
-    }
+    // The frame around the panels
 
     fn render_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = t();
         let st = &self.state.settings;
+        let wall = self.state.wall;
         let toggle = |id: &'static str, text: &'static str, on: bool, set: fn(&mut Settings, bool)| {
-            h_flex()
-                .id(id)
-                .gap(px(5.))
-                .cursor_pointer()
-                .child(ui::checkbox(on))
-                .child(text)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    set(&mut this.state.settings, !on);
-                    this.save();
-                    this.refresh(cx);
-                }))
+            ui::check(id, on, text).gap(px(5.)).on_click(cx.listener(move |this, _, _, cx| {
+                set(&mut this.state.settings, !on);
+                this.changed(cx);
+            }))
         };
         h_flex()
             .flex_none()
@@ -676,54 +733,108 @@ impl Yaqs {
             .bg(c(BG_DEEP))
             .border_b_1()
             .border_color(c(LINE))
-            .child(
-                div()
-                    .mr(px(6.))
-                    .font_family(DISPLAY)
-                    .text_size(px(20.))
-                    .font_weight(FontWeight::BOLD)
-                    .line_height(relative(1.15))
-                    .text_color(c(WHITE))
-                    .child(self.state.view_title()),
-            )
-            .child(ui::field().w(px(260.)).child(ui::input(&self.search).cleanable(true)))
-            .child(
-                h_flex()
-                    .gap(px(12.))
-                    .text_size(px(13.5))
-                    .text_color(c(DIM))
-                    .child(toggle("hide-empty", "Hide empty", st.hide_empty, |s, v| s.hide_empty = v))
-                    .child(toggle("hide-full", "Hide full", st.hide_full, |s, v| s.hide_full = v))
-                    .child(toggle("hide-offline", "Hide offline", st.hide_offline, |s, v| s.hide_offline = v)),
-            )
+            .child(ui::heading(20., self.state.view_title()).mr(px(6.)))
+            .when(self.state.view.is_list(), |d| {
+                d.child(ui::field().w(px(260.)).child(ui::input(&self.search).cleanable(true).aria_label(t.search_aria))).child(
+                    h_flex()
+                        .gap(px(12.))
+                        .text_size(px(13.5))
+                        .text_color(c(DIM))
+                        .child(toggle("hide-empty", t.filter_hide_empty, st.hide_empty, |s, v| s.hide_empty = v))
+                        .child(toggle("hide-full", t.filter_hide_full, st.hide_full, |s, v| s.hide_full = v))
+                        .child(toggle("hide-offline", t.filter_hide_offline, st.hide_offline, |s, v| s.hide_offline = v)),
+                )
+            })
             .child(div().flex_1())
-            .child(ui::btn("wall", "Wall").on_click(cx.listener(|this, _, _, cx| this.not_in_spike("Wall mode", cx))))
-            .child(ui::btn_primary("add", "Add servers").on_click(cx.listener(|this, _, window, cx| {
-                this.add_open = !this.add_open;
-                if this.add_open {
-                    this.add.update(cx, |s, cx| s.focus(window, cx));
-                }
-                cx.notify();
-            })))
-            .child(ui::btn_icon_bordered("options", IconName::Settings).on_click(cx.listener(|this, _, _, cx| this.not_in_spike("Settings", cx))))
+            .when(self.state.view.is_list(), |d| {
+                let b = if wall { ui::btn_primary("wall", t.wall) } else { ui::btn("wall", t.wall) };
+                d.child(b.on_click(cx.listener(|this, _, _, cx| {
+                    this.state.wall = !this.state.wall;
+                    this.changed(cx);
+                })))
+            })
+            .child(ui::btn_primary("add", t.add_servers).on_click(cx.listener(|this, _, window, cx| this.open_add(window, cx))))
+            .child(
+                div().relative().child(self.options_anchor()).child(
+                    ui::btn_icon_bordered("options", IconName::Settings)
+                        .when(self.popup.is_none(), |b| b.tooltip(ui::tip(t.options)))
+                        .aria_label(t.options)
+                        .on_click(cx.listener(|this, _, window, cx| this.options_menu(window, cx))),
+                ),
+            )
     }
 
-    fn render_add_bar(&mut self) -> impl IntoElement {
-        h_flex()
-            .flex_none()
-            .gap(px(10.))
-            .px(px(12.))
-            .py(px(8.))
-            .bg(c(BG))
-            .border_b_1()
-            .border_color(c(LINE))
-            .text_size(px(13.5))
-            .child(div().text_color(c(DIM)).child("Add servers"))
-            .child(ui::field().w(px(360.)).child(ui::input(&self.add)))
-            .child(div().text_color(c(FAINT)).child("Enter to add to this category"))
+    /// .bulk: what to do with the checked servers.
+    fn render_bulk_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if self.checked.is_empty() {
+            return None;
+        }
+        let t = t();
+        let n = self.checked.len();
+        let mut tags: Vec<String> = vec![];
+        for s in self.state.servers.iter().filter(|s| self.checked.contains(&s.addr)) {
+            tags.extend(s.tags.iter().filter(|x| !tags.contains(x)).cloned().collect::<Vec<_>>());
+        }
+        let choices = self
+            .state
+            .categories
+            .iter()
+            .map(|c| choice(&c.id, c.name.clone()))
+            .chain([choice("-", t.uncategorized), choice("", t.tbl_move_to)])
+            .collect::<Vec<_>>();
+        let move_to = self.select_box("bulk-move", "", choices, cx, |this, v, _, cx| {
+            if !v.is_empty() {
+                let addrs = this.checked_list();
+                this.move_to_category(&addrs, (v != "-").then_some(v), cx);
+            }
+        });
+        let tag_box = self.tag_box(TagBox::Checked, 150., 30., window, cx);
+        Some(
+            h_flex()
+                .flex_none()
+                .flex_wrap()
+                .gap(px(8.))
+                .px(px(12.))
+                .py(px(6.))
+                .bg(c(BLUE).opacity(0.12))
+                .border_b_1()
+                .border_color(c(LINE))
+                .child(h_flex().gap(px(4.)).child(div().font_weight(FontWeight::BOLD).child(n.to_string())).child(t.tbl_selected))
+                .child(move_to.w(px(150.)).aria_label(t.tbl_move_aria))
+                .child(tag_box)
+                .children(tags.into_iter().map(|tag| {
+                    let color = self.state.tag_color(&tag);
+                    div()
+                        .id(SharedString::from(format!("bulk-tag-{tag}")))
+                        .cursor_pointer()
+                        .tooltip(ui::tip(t.tbl_remove_from_selected))
+                        .child(ui::chip(format!("{tag} ✕"), color))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let addrs = this.checked_list();
+                            this.state.remove_tag(&addrs, &tag);
+                            this.changed(cx);
+                        }))
+                }))
+                .child(div().flex_1())
+                .child(ui::btn_primary("bulk-edit", (t.tbl_edit_n)(n)).on_click(cx.listener(|this, _, window, cx| {
+                    let addrs = this.checked_list();
+                    this.open_bulk(addrs, window, cx);
+                })))
+                .child(ui::btn("bulk-remove", t.remove).text_color(c(BAD)).on_click(cx.listener(move |this, _, window, cx| {
+                    this.confirm((t.tbl_confirm_remove)(n), t.remove, window, cx, |this, _, cx| {
+                        let addrs = this.checked_list();
+                        this.remove_servers(&addrs, cx);
+                    });
+                })))
+                .child(ui::btn_ghost("bulk-clear", t.tbl_clear_selection).on_click(cx.listener(|this, _, _, cx| {
+                    this.checked.clear();
+                    this.touch(cx);
+                }))),
+        )
     }
 
     fn render_status(&mut self) -> impl IntoElement {
+        let t = t();
         let now = yaqs_core::poller::now_ms();
         let n = self.state.servers.len();
         h_flex()
@@ -737,97 +848,129 @@ impl Yaqs {
             .border_t_1()
             .border_color(c(LINE))
             .overflow_hidden()
-            .child(
-                h_flex()
-                    .gap(px(6.))
-                    .child(ui::dot(if n > 0 { ui::Dot::On } else { ui::Dot::Wait }))
-                    .child(format!("Watching {n} {}", if n == 1 { "server" } else { "servers" })),
-            )
-            .child(format!("Updated {}", ago(self.live.last_update, now)))
-            .child(format!("Refresh {} s, selected 1 s", self.state.settings.interval))
-            .when(self.rejected > 0, |d| {
-                d.child(div().text_color(c(WARN)).child(format!(
-                    "{} invalid {}",
-                    self.rejected,
-                    if self.rejected == 1 { "address" } else { "addresses" }
-                )))
+            .whitespace_nowrap()
+            .child(h_flex().gap(px(6.)).child(ui::dot(if n > 0 { ui::Dot::On } else { ui::Dot::Wait })).child((t.status_watching)(n)))
+            .child((t.status_updated)(&ago(self.live.last_update, now)))
+            .child((t.status_refresh)(self.state.settings.interval))
+            .when(!self.rejected.is_empty(), |d| {
+                d.child(
+                    div()
+                        .id("rejected")
+                        .text_color(c(WARN))
+                        .tooltip(ui::tip(self.rejected.join("\n")))
+                        .child((t.status_invalid)(self.rejected.len())),
+                )
             })
             .child(div().flex_1())
-            .child(div().text_color(c(FAINT)).child("Ping measured from this PC"))
+            .child(div().text_color(c(FAINT)).child(t.status_ping))
     }
 
-    /// .toasts: messages in the bottom right, gone after 6 s.
-    fn render_toast(&mut self) -> Option<impl IntoElement> {
-        let (msg, _) = self.notice.as_ref().filter(|(_, at)| at.elapsed() < Duration::from_secs(6))?;
-        Some(
-            div().absolute().right(px(16.)).bottom(px(40.)).w(px(340.)).child(
-                div()
-                    .px(px(12.))
-                    .py(px(10.))
-                    .bg(c(BG))
-                    .border_1()
-                    .border_l_3()
-                    .border_color(c(LINE))
-                    .rounded(px(10.))
-                    .shadow(vec![BoxShadow {
-                        color: c(0x000000).opacity(0.45),
-                        offset: point(px(0.), px(10.)),
-                        blur_radius: px(30.),
-                        spread_radius: px(0.),
-                inset: false,
-                    }])
-                    .child(msg.clone()),
-            ),
-        )
+    /// The window title shows live totals, like a tab on a second screen.
+    fn update_title(&mut self, window: &mut Window) {
+        let down = if self.totals.view_down > 0 { format!("⚠{} ", self.totals.view_down) } else { String::new() };
+        let view = if self.state.view.is_list() { format!("{} · ", self.state.view_title()) } else { String::new() };
+        let title = format!("{down}({}) {view}YAQS", self.totals.view_players);
+        if title != self.title {
+            window.set_window_title(&title);
+            self.title = title;
+        }
+    }
+
+    /// Lays the columns out again when the middle's width changed.
+    fn fit_table(&mut self, cx: &mut Context<Self>) {
+        let w = self.main_width.get() - 12.; // the scrollbar
+        self.table.update(cx, |t, cx| {
+            if w > 0. && (t.delegate().width - w).abs() >= 1. {
+                t.delegate_mut().width = w;
+                t.refresh(cx);
+            }
+        });
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum UpdateOutcome {
+    Latest,
+    Installing,
+    Failed,
+}
+
+/// Writes yaqs-<date>.json, or yaqs-<date> (1).json… when that one is taken.
+fn write_export(dir: &std::path::Path, pack: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let day = chrono::Local::now().format("%Y-%m-%d");
+    for i in 0.. {
+        let name = if i == 0 { format!("yaqs-{day}.json") } else { format!("yaqs-{day} ({i}).json") };
+        match std::fs::File::create_new(dir.join(name)) {
+            Ok(mut f) => return f.write_all(pack.as_bytes()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
+}
+
+impl Focusable for Yaqs {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
     }
 }
 
 impl Render for Yaqs {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.frames += 1;
-        // The window title shows live totals, like a tab on a second screen.
-        let (mut players, mut down) = (0, 0);
-        for a in self.view_addrs() {
-            match self.live.results.get(&a) {
-                Some(r) if r.online => players += r.info.as_ref().map_or(0, |i| i.players.saturating_sub(i.bots) as u32),
-                Some(_) => down += 1,
-                None => {}
-            }
+        self.update_title(window);
+        self.fit_table(cx);
+        // Keys go to whatever has the focus; when that went away, back here.
+        // The table takes it on a click and would draw a ring around itself.
+        if window.focused(cx).is_none() || self.table.focus_handle(cx).is_focused(window) {
+            self.focus.focus(window, cx);
         }
-        let warn = if down > 0 { format!("⚠{down} ") } else { String::new() };
-        window.set_window_title(&format!("{warn}({players}) {} · YAQS", self.state.view_title()));
 
-        // Lay the columns out again when the table's width changed.
-        let w = self.table_width.get();
-        if w > 0. {
-            self.set_table_width(w, cx);
-        }
+        let list = self.state.view.is_list() && !self.state.servers.is_empty();
+        let table = self.shows_table();
+        let narrow = f32::from(window.viewport_size().width) <= NARROW;
         let toolbar = self.render_toolbar(cx);
-        let add_bar = self.add_open.then(|| self.render_add_bar());
+        let bulk = if table { self.render_bulk_bar(window, cx).map(|b| b.into_any_element()) } else { None };
         let status = self.render_status();
-        let toast = self.render_toast();
-        let width_cell = self.table_width.clone();
-        let me = cx.entity().downgrade();
-        let chart_h = if self.state.settings.chart_open { crate::chart::OPEN_HEIGHT } else { crate::chart::CLOSED_HEIGHT };
-        let cached = |w: Option<f32>, h: Option<f32>| {
+        let dialog = self.render_dialog(window, cx);
+        let ask = self.render_ask(cx);
+        let popup = self.render_popup(window, cx);
+        let suggestions = self.render_suggestions(window, cx);
+        let toasts = self.render_toasts(cx);
+
+        let cached = |view: AnyView, w: Option<f32>, h: Option<f32>| {
             let s = StyleRefinement::default();
-            let s = match w {
-                Some(w) => s.w(px(w)).flex_none(),
-                None => s.w_full(),
-            };
-            match h {
-                Some(h) => s.h(px(h)).flex_none(),
-                None => s.h_full(),
-            }
+            let s = w.map_or(s.clone().w_full(), |w| s.w(px(w)).flex_none());
+            view.cached(h.map_or(s.clone().h_full(), |h| s.h(px(h)).flex_none()))
         };
-        let sidebar = AnyView::from(self.sidebar_view.clone()).cached(cached(Some(236.), None));
-        let chart = AnyView::from(self.chart_view.clone()).cached(cached(None, Some(chart_h)));
-        let detail = self.detail.is_some().then(|| AnyView::from(self.detail_view.clone()).cached(cached(Some(410.), None)));
-        let table = AnyView::from(self.table_view.clone()).cached(StyleRefinement::default().size_full());
+        let chart_h = if self.state.settings.chart_open { crate::chart::OPEN_HEIGHT } else { crate::chart::CLOSED_HEIGHT };
+        let sidebar = cached(self.sidebar_view.clone().into(), Some(236.), None);
+        let chart = list.then(|| cached(self.chart_view.clone().into(), None, Some(chart_h)));
+        let detail = self.detail.is_some().then(|| cached(self.detail_view.clone().into(), Some(410.), None));
+        let (beside, over) = if narrow { (None, detail) } else { (detail, None) };
+        let middle = cached(if table { self.table_view.clone().into() } else { self.main_view.clone().into() }, None, None);
+
+        let (width, me) = (self.main_width.clone(), cx.entity().downgrade());
+        let measure = canvas(
+            move |b, _, cx| {
+                let w = f32::from(b.size.width);
+                if (width.get() - w).abs() >= 1. {
+                    width.set(w);
+                    let me = me.clone();
+                    cx.defer(move |cx| {
+                        let _ = me.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        );
 
         v_flex()
             .relative()
             .size_full()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
             .bg(c(BG_DEEP))
             .text_color(c(TEXT))
             .font_family("Inter")
@@ -836,6 +979,7 @@ impl Render for Yaqs {
             .font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1), ("cv11".into(), 1)])))
             .child(
                 h_flex()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .items_start()
@@ -847,36 +991,18 @@ impl Render for Yaqs {
                             .h_full()
                             .bg(c(BG_DEEP))
                             .child(toolbar)
-                            .children(add_bar)
-                            .child(
-                                div()
-                                    .relative()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .child(
-                                        canvas(
-                                            move |b, _, cx| {
-                                                let w = f32::from(b.size.width) - 12.;
-                                                if (width_cell.get() - w).abs() >= 1. {
-                                                    width_cell.set(w);
-                                                    let me = me.clone();
-                                                    cx.defer(move |cx| {
-                                                        let _ = me.update(cx, |_, cx| cx.notify());
-                                                    });
-                                                }
-                                            },
-                                            |_, _, _, _| {},
-                                        )
-                                        .absolute()
-                                        .size_full(),
-                                    )
-                                    .child(table),
-                            )
-                            .child(chart),
+                            .children(bulk)
+                            .child(div().relative().flex_1().min_h_0().child(measure.absolute().size_full()).child(middle))
+                            .children(chart),
                     )
-                    .children(detail),
+                    .children(beside)
+                    .children(over.map(|d| div().absolute().top_0().bottom_0().right_0().w(px(410.)).occlude().shadow(ui::shadow(0., 40., 0.5)).child(d))),
             )
             .child(status)
-            .children(toast)
+            .children(toasts)
+            .children(dialog)
+            .children(ask)
+            .children(suggestions)
+            .children(popup)
     }
 }

@@ -3,6 +3,7 @@
 //! Ported from src/components/ServerTable.tsx.
 
 use crate::app::Yaqs;
+use crate::i18n::t;
 use crate::model::{Dir, Row, SortKey, Status};
 use crate::theme::*;
 use crate::ui::{self, Dot};
@@ -11,7 +12,8 @@ use gpui_kit::component::table::{Column, TableDelegate, TableState};
 use gpui_kit::component::{h_flex, Icon};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// How long a row flash lasts.
@@ -53,14 +55,14 @@ impl Col {
 
     fn label(self) -> &'static str {
         match self {
-            Col::Name => "Server",
-            Col::Addr => "Address",
-            Col::Map => "Map",
-            Col::Players => "Players",
-            Col::Ping => "Ping",
-            Col::Game => "Game",
-            Col::Tags => "Tags",
-            Col::Updated => "Updated",
+            Col::Name => t().col_server,
+            Col::Addr => t().col_address,
+            Col::Map => t().col_map,
+            Col::Players => t().col_players,
+            Col::Ping => t().col_ping,
+            Col::Game => t().col_game,
+            Col::Tags => t().col_tags,
+            Col::Updated => t().col_updated,
             _ => "",
         }
     }
@@ -92,7 +94,9 @@ impl Render for DragPreview {
 }
 
 pub struct ServerTable {
-    pub rows: Vec<Row>,
+    pub rows: Vec<Rc<Row>>,
+    /// Rows still flashing, and since when.
+    pub changes: HashMap<SharedString, (Instant, Dir)>,
     pub cols: Vec<Col>,
     pub sort: (SortKey, i8),
     /// The selection is by address, not row index: rows reorder on every
@@ -110,6 +114,7 @@ impl ServerTable {
     pub fn new(root: WeakEntity<Yaqs>) -> Self {
         ServerTable {
             rows: vec![],
+            changes: HashMap::new(),
             cols: vec![],
             sort: (SortKey::Players, -1),
             selected: None,
@@ -186,14 +191,14 @@ impl TableDelegate for ServerTable {
             Col::Check => {
                 let all = !self.rows.is_empty() && self.rows.iter().all(|r| self.checked.contains(&r.addr));
                 let root = self.root.clone();
-                base.child(div().id("check-all").cursor_pointer().child(ui::checkbox(all)).on_click(move |_, _, cx| {
+                base.child(div().id("check-all").cursor_pointer().tooltip(ui::tip(t().tbl_select_all)).child(ui::checkbox(all)).on_click(move |_, _, cx| {
                     cx.stop_propagation();
                     let _ = root.update(cx, |r, cx| r.check_all(!all, cx));
                 }))
                 .into_any_element()
             }
-            Col::Lock => base.justify_center().child(Icon::new(IconName::Lock).size(px(12.)).text_color(c(WARN))).into_any_element(),
-            Col::Vac => base.justify_center().child(Icon::new(IconName::Shield).size(px(12.)).text_color(c(FAINT))).into_any_element(),
+            Col::Lock => base.id("th-lock").justify_center().tooltip(ui::tip(t().col_password)).child(Icon::new(IconName::Lock).size(px(12.)).text_color(c(WARN))).into_any_element(),
+            Col::Vac => base.id("th-vac").justify_center().tooltip(ui::tip(t().col_vac_secured)).child(Icon::new(IconName::Shield).size(px(12.)).text_color(c(FAINT))).into_any_element(),
             Col::Status => base.into_any_element(),
             _ => {
                 let Some(key) = col.sort() else { return base.child(col.label()).into_any_element() };
@@ -240,16 +245,31 @@ impl TableDelegate for ServerTable {
         } else {
             vec![addr]
         };
+        let (menu_root, menu_addrs) = (self.root.clone(), dragged.clone());
         let mut tr = div()
             .id(("row", ix))
             .relative()
             .on_click(move |ev, _, cx| {
                 let a = click_addr.clone();
-                let ctrl = ev.modifiers().control;
-                let _ = root.update(cx, |r, cx| if ctrl { r.toggle_checked(&a, cx) } else { r.click_row(a, cx) });
+                let keys = ev.modifiers();
+                let _ = root.update(cx, |r, cx| r.click_row(a, keys, cx));
+            })
+            // On the way down: the DataTable would open an (empty) menu of its
+            // own on the way up, and that one would take the keyboard.
+            .capture_any_mouse_down(move |ev, window, cx| {
+                if ev.button != MouseButton::Right {
+                    return;
+                }
+                let (addrs, at) = (menu_addrs.clone(), ev.position);
+                let _ = menu_root.update(cx, |r, cx| {
+                    if !r.is_covered(at) {
+                        cx.stop_propagation();
+                        r.server_menu(addrs, at, window, cx);
+                    }
+                });
             })
             .on_drag(DraggedServers(dragged), move |d, _, _, cx| {
-                let l = if d.0.len() > 1 { format!("{} servers", d.0.len()).into() } else { label.clone() };
+                let l = if d.0.len() > 1 { (t().servers)(d.0.len()).into() } else { label.clone() };
                 cx.new(|_| DragPreview(l))
             });
         if self.checked.contains(&row.addr) {
@@ -262,7 +282,7 @@ impl TableDelegate for ServerTable {
         // flash-up/down/same keyframes, a 1.6 s ease-out fade. The app wakes
         // the table about 15 times a second while a fade runs (see
         // Yaqs::flash_ticker), rather than an animation asking for every vsync.
-        if let Some((at, dir)) = row.change {
+        if let Some((at, dir)) = self.changes.get(&row.addr).copied() {
             let t = Instant::now().duration_since(at).as_secs_f32() / FLASH.as_secs_f32();
             if t < 1. {
                 let (color, alpha) = match dir {
@@ -290,7 +310,7 @@ impl TableDelegate for ServerTable {
                 let addr = row.addr.to_string();
                 h_flex()
                     .size_full()
-                    .child(div().id(("check", ix)).cursor_pointer().child(ui::checkbox(self.checked.contains(&row.addr))).on_click(
+                    .child(div().id(("check", ix)).role(Role::CheckBox).aria_label((t().row_select)(&row.name)).aria_toggled(self.checked.contains(&row.addr).into()).cursor_pointer().child(ui::checkbox(self.checked.contains(&row.addr))).on_click(
                         move |_, _, cx| {
                             cx.stop_propagation();
                             let a = addr.clone();
@@ -300,7 +320,13 @@ impl TableDelegate for ServerTable {
                     .into_any_element()
             }
             Col::Status => h_flex()
+                .id(("status", ix))
                 .size_full()
+                .tooltip(ui::tip(match row.status {
+                    Status::Waiting => t().row_waiting.to_string(),
+                    Status::Online => t().row_online.into(),
+                    Status::Offline => (t().row_offline_err)(row.error.as_deref().unwrap_or("")),
+                }))
                 .child(ui::dot(match row.status {
                     Status::Waiting => Dot::Wait,
                     Status::Online => Dot::On,
@@ -310,12 +336,12 @@ impl TableDelegate for ServerTable {
             Col::Lock => h_flex()
                 .size_full()
                 .justify_center()
-                .when(row.password, |d| d.child(Icon::new(IconName::Lock).size(px(12.)).text_color(c(WARN))))
+                .when(row.password, |d| d.child(div().id(("lock", ix)).tooltip(ui::tip(t().row_password_protected)).child(Icon::new(IconName::Lock).size(px(12.)).text_color(c(WARN)))))
                 .into_any_element(),
             Col::Vac => h_flex()
                 .size_full()
                 .justify_center()
-                .when(row.vac, |d| d.child(Icon::new(IconName::Shield).size(px(12.)).text_color(c(FAINT)).opacity(0.75)))
+                .when(row.vac, |d| d.child(div().id(("vac", ix)).tooltip(ui::tip(t().col_vac_secured)).child(Icon::new(IconName::Shield).size(px(12.)).text_color(c(FAINT)).opacity(0.75))))
                 .into_any_element(),
             Col::Name => {
                 let addr = row.addr.to_string();
@@ -332,14 +358,17 @@ impl TableDelegate for ServerTable {
                             .cursor_pointer()
                             .text_size(px(13.))
                             .text_color(if row.favorite { c(WARN) } else { c(FAINT).opacity(0.35) })
+                            .tooltip(ui::tip(if row.favorite { t().row_unfavorite } else { t().row_favorite }))
                             .child("★")
                             .on_click(move |_, _, cx| {
                                 cx.stop_propagation();
                                 let addr = addr.clone();
-                                let _ = root.update(cx, |r, cx| r.toggle_favorite(&[addr], cx));
+                                let _ = root.update(cx, |r, cx| r.set_favorite(&[addr], None, cx));
                             }),
                     )
-                    .when_some(row.country.as_ref().and_then(|cc| ui::flag(cc, 16., 12.)), |d, f| d.child(f.mr(px(6.))))
+                    .when_some(row.country.as_ref().and_then(|(cc, name)| Some((ui::flag(cc, 16., 12.)?, name.clone()))), |d, (f, name)| {
+                        d.child(div().id(("flag", ix)).flex_none().mr(px(6.)).tooltip(ui::tip(name)).child(f))
+                    })
                     .child(
                         div()
                             .flex_shrink(1.)
@@ -367,14 +396,14 @@ impl TableDelegate for ServerTable {
                     return h_flex()
                         .size_full()
                         .text_color(faint)
-                        .when(row.status == Status::Offline, |d| d.child("offline"))
+                        .when(row.status == Status::Offline, |d| d.child(t().row_offline))
                         .into_any_element();
                 }
-                let fill = ((row.humans + row.bots) as f32 / row.max.max(1) as f32).min(1.0);
-                let reserve = (row.public_slots < row.max).then(|| row.public_slots as f32 / row.max.max(1) as f32);
                 h_flex()
+                    .id(("players", ix))
                     .size_full()
                     .gap(px(8.))
+                    .tooltip(ui::tip((t().row_slots)(row.humans as usize, row.bots as usize, row.max as usize, row.reserved as usize, row.full)))
                     .child(
                         h_flex()
                             .w(px(58.))
@@ -384,35 +413,7 @@ impl TableDelegate for ServerTable {
                             .when(row.bots > 0, |d| d.child(div().ml(px(1.)).text_size(px(12.)).text_color(dim).child(format!("+{}", row.bots))))
                             .child(div().text_color(dim).child(format!("/{}", row.max))),
                     )
-                    .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_w(px(40.))
-                            .h(px(10.))
-                            .rounded(px(2.))
-                            .bg(if sel { c(0x000000).opacity(0.3) } else { c(BG_SUNK) })
-                            .child(
-                                div()
-                                    .h_full()
-                                    .rounded(px(2.))
-                                    .w(relative(fill))
-                                    .bg(if row.full { ui::full_grad() } else { ui::grad() }),
-                            )
-                            .when_some(reserve, |d, at| {
-                                d.child(
-                                    div()
-                                        .absolute()
-                                        .top(px(-2.))
-                                        .bottom(px(-2.))
-                                        .left(relative(at))
-                                        .ml(px(-1.))
-                                        .w(px(2.))
-                                        .rounded(px(1.))
-                                        .bg(c(WARN)),
-                                )
-                            }),
-                    )
+                    .child(ui::meter(row, 10., if sel { c(0x000000).opacity(0.3) } else { c(BG_SUNK) }).flex_1().min_w(px(40.)))
                     .into_any_element()
             }
             Col::Ping => match row.ping {
@@ -437,6 +438,6 @@ impl TableDelegate for ServerTable {
 
     fn render_empty(&mut self, _: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
         let text = self.root.upgrade().map(|r| r.read(cx).empty_text()).unwrap_or_default();
-        div().size_full().px(px(16.)).py(px(32.)).text_color(c(DIM)).child(text)
+        div().size_full().px(px(16.)).py(px(32.)).child(ui::para(text, DIM))
     }
 }

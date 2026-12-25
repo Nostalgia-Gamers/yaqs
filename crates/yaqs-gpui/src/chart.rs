@@ -3,7 +3,9 @@
 //! src/components/PlayersChart.tsx and Sparkline.tsx.
 
 use crate::app::Yaqs;
+use crate::i18n::{lang, t, Lang};
 use crate::theme::*;
+use crate::ui;
 use chrono::{Local, TimeZone};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -51,23 +53,28 @@ pub fn nice_scale(v: f32) -> (f32, f32) {
 }
 
 fn win_label(s: u64) -> String {
+    let s = s as usize;
     if s < 3600 {
-        format!("{} min", s / 60)
+        (t().ch_minutes)(s / 60)
     } else if s < 86400 {
-        format!("{} h", s / 3600)
+        (t().ch_hours)(s / 3600)
     } else {
-        let d = s / 86400;
-        format!("{d} {}", if d == 1 { "day" } else { "days" })
+        (t().ch_days)(s / 86400)
     }
 }
 
-/// Like Intl.DateTimeFormat('en', { hour: '2-digit', minute: '2-digit' }).
+/// Hour and minute, the way each language writes them; with the weekday for
+/// windows longer than a day.
 fn clock(ms: u64, with_day: bool) -> String {
-    match Local.timestamp_millis_opt(ms as i64).single() {
-        Some(t) if with_day => t.format("%a %I:%M %p").to_string(),
-        Some(t) => t.format("%I:%M %p").to_string(),
-        None => String::new(),
+    use chrono::Locale::{en_US, es_AR};
+    let Some(at) = Local.timestamp_millis_opt(ms as i64).single() else { return String::new() };
+    match (lang(), with_day) {
+        (Lang::En, false) => at.format_localized("%I:%M %p", en_US),
+        (Lang::En, true) => at.format_localized("%a %I:%M %p", en_US),
+        (Lang::EsAr, false) => at.format_localized("%H:%M", es_AR),
+        (Lang::EsAr, true) => at.format_localized("%a, %H:%M", es_AR),
     }
+    .to_string()
 }
 
 impl Yaqs {
@@ -84,7 +91,9 @@ impl Yaqs {
         self.chart.data = Some(self.backend.history.chart(&addrs, win.clamp(60, 3 * 86400) * 1000, BARS, now));
         self.chart.key = key;
         let every = if self.state.settings.chart_open { (win as f64 / BARS as f64).clamp(5., 60.) } else { 30. };
-        self.chart.due = Instant::now() + Duration::from_secs_f64(every);
+        // Nothing recorded yet (a new list): look again soon.
+        let empty = self.chart.data.as_ref().is_some_and(|d| d.values.iter().all(Option::is_none));
+        self.chart.due = Instant::now() + Duration::from_secs_f64(if empty { 5. } else { every });
     }
 
     pub fn render_chart(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -93,9 +102,7 @@ impl Yaqs {
         let data = self.chart.data.as_ref();
         let vals: Vec<f32> = data.map(|d| d.values.iter().flatten().copied().collect()).unwrap_or_default();
         // "Now" is the live total, like the sidebar, not the last bar's average.
-        let addrs = self.view_addrs();
-        let seen = addrs.iter().any(|a| self.live.results.contains_key(a));
-        let live_now: u32 = addrs.iter().filter_map(|a| self.live.humans(a)).sum();
+        let (seen, live_now) = (self.totals.view_seen, self.totals.view_players);
         let stats = (!vals.is_empty()).then(|| {
             let now = if seen { live_now } else { vals.last().copied().unwrap_or(0.).round() as u32 };
             // The highest total seen, not the tallest bar (bars are averages).
@@ -133,6 +140,7 @@ impl Yaqs {
             return section.child(
                 h_flex()
                     .id("pc-bar")
+                    .tooltip(ui::tip(t().ch_expand))
                     .h(px(30.))
                     .px(px(12.))
                     .gap(px(14.))
@@ -141,14 +149,14 @@ impl Yaqs {
                     .cursor_pointer()
                     .hover(|s| s.bg(c(BG)).text_color(c(TEXT)))
                     .child(div().w(px(10.)).text_color(c(FAINT)).child("▸"))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child("Players over time"))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(t().ch_title))
                     .when_some(stats, |d, (now, peak, _, _, _)| {
                         let b = |v: u32| div().font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(v.to_string());
                         d.child(
                             h_flex()
                                 .gap(px(12.))
-                                .child(h_flex().gap(px(4.)).child("Now").child(b(now)))
-                                .child(h_flex().gap(px(4.)).child("Peak").child(b(peak)))
+                                .child(h_flex().gap(px(4.)).child(t().ch_now).child(b(now)))
+                                .child(h_flex().gap(px(4.)).child(t().ch_peak).child(b(peak)))
                                 .child(div().text_color(c(FAINT)).child(win_label(win))),
                         )
                     })
@@ -157,8 +165,7 @@ impl Yaqs {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.settings.chart_open = true;
                         this.refresh_chart(true);
-                        this.save();
-                        cx.notify();
+                        this.changed(cx);
                     })),
             );
         }
@@ -176,25 +183,28 @@ impl Yaqs {
             .child(
                 h_flex()
                     .id("pc-toggle")
+                    .tooltip(ui::tip(t().ch_collapse))
                     .gap(px(6.))
                     .cursor_pointer()
                     .text_size(px(13.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(div().w(px(10.)).text_color(c(FAINT)).child("▾"))
-                    .child("Players over time")
+                    .child(t().ch_title)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.settings.chart_open = false;
-                        this.save();
-                        cx.notify();
+                        this.changed(cx);
                     })),
             )
             .when_some(stats, |d, (now, peak, avg, _, _)| {
-                d.child(h_flex().gap(px(14.)).text_size(px(12.5)).child(stat("Now", now)).child(stat("Peak", peak)).child(stat("Average", avg)))
+                d.child(h_flex().gap(px(14.)).text_size(px(12.5)).child(stat(t().ch_now, now)).child(stat(t().ch_peak, peak)).child(stat(t().ch_avg, avg)))
             })
             .child(div().flex_1())
             .child(
                 // .pc-windows: a segmented pill.
                 h_flex()
+                    .id("pc-windows")
+                    .role(Role::RadioGroup)
+                    .aria_label(t().ch_window)
                     .p(px(2.))
                     .gap(px(2.))
                     .bg(c(BG_DEEP))
@@ -216,8 +226,7 @@ impl Yaqs {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.state.settings.chart_window = s;
                                 this.refresh_chart(true);
-                                this.save();
-                                cx.notify();
+                                this.changed(cx);
                             }))
                     })),
             );
@@ -305,14 +314,11 @@ impl Yaqs {
                 .when(left_side, |d| d.items_end())
                 .child(div().text_color(c(DIM)).child(format!("{}–{}", clock(from, with_day), clock(from + d.bucket, with_day))))
                 .child(div().font_weight(FontWeight::BOLD).text_color(c(WHITE)).child(match hv {
-                    Some(v) => {
-                        let n = v.round() as u32;
-                        format!("{n} {}", if n == 1 { "player" } else { "players" })
-                    }
-                    None => "No data (YAQS was closed)".into(),
+                    Some(v) => (t().ch_players)(v.round() as usize),
+                    None => t().ch_gap.into(),
                 }))
-                .when(hv.is_some(), |d| d.child(div().text_size(px(11.5)).text_color(c(FAINT)).child("average in this bar")))
-                .when_some(lo.zip(hi), |d, (lo, hi)| d.child(div().text_size(px(11.5)).text_color(c(DIM)).child(format!("min {lo} · max {hi}"))));
+                .when(hv.is_some(), |d| d.child(div().text_size(px(11.5)).text_color(c(FAINT)).child(t().ch_avg_note)))
+                .when_some(lo.zip(hi), |d, (lo, hi)| d.child(div().text_size(px(11.5)).text_color(c(DIM)).child((t().ch_range)(lo as usize, hi as usize))));
             // .pc-tip.left sits left of the bar; .right to its right.
             let anchor = div().absolute().top(px(2.));
             if left_side {
@@ -325,6 +331,11 @@ impl Yaqs {
         section = section.child(
             div()
                 .id("chart-plot")
+                .role(Role::Image)
+                .aria_label(match stats {
+                    Some((now, peak, avg, _, _)) => (t().ch_summary)(&win_label(win), now as usize, peak as usize, avg as usize),
+                    None => t().ch_no_data.into(),
+                })
                 .relative()
                 .mt(px(4.))
                 .w_full()
@@ -332,7 +343,7 @@ impl Yaqs {
                 .child(plot)
                 .children(ticks.iter().map(|t| tick_label(format!("{}", t.round())).left_0().w(px(PAD_L - 6.)).top(px(y_of(*t) - 6.5)).flex().justify_end()))
                 .children([0, n / 3, 2 * n / 3].into_iter().map(|i| tick_label(clock(d.start + i as u64 * d.bucket, with_day)).left(px(x_of(i, width))).bottom(px(2.))))
-                .child(tick_label("now".into()).right(px(PAD_R)).bottom(px(2.)))
+                .child(tick_label(t().ch_now_label.into()).right(px(PAD_R)).bottom(px(2.)))
                 .when(stats.is_none(), |d| {
                     d.child(
                         div()
@@ -346,7 +357,7 @@ impl Yaqs {
                             .justify_center()
                             .text_size(px(13.))
                             .text_color(c(FAINT))
-                            .child("No data yet. YAQS records player counts while it runs."),
+                            .child(t().ch_no_data),
                     )
                 })
                 .children(tooltip)
@@ -361,13 +372,13 @@ impl Yaqs {
                     let hover = inside.then_some(i as usize);
                     if hover != this.chart.hover {
                         this.chart.hover = hover;
-                        cx.notify();
+                        this.chart_view.update(cx, |_, cx| cx.notify());
                     }
                 }))
                 .on_hover(cx.listener(|this, inside: &bool, _, cx| {
                     if !inside && this.chart.hover.is_some() {
                         this.chart.hover = None;
-                        cx.notify();
+                        this.chart_view.update(cx, |_, cx| cx.notify());
                     }
                 })),
         );
@@ -377,9 +388,9 @@ impl Yaqs {
 
 /// .spark: a line over time on a sunk background; None breaks the line.
 /// Like Sparkline.tsx, it shows the last 150 values.
-pub fn sparkline(values: Vec<Option<f32>>, max: Option<f32>, color: Hsla, height: f32) -> impl IntoElement {
+pub fn sparkline(label: &'static str, values: Vec<Option<f32>>, max: Option<f32>, color: Hsla, height: f32) -> impl IntoElement {
     let values: Vec<Option<f32>> = values.iter().rev().take(150).rev().copied().collect();
-    div().w_full().h(px(height)).rounded(px(4.)).bg(c(BG_SUNK)).child(
+    div().id(label).role(Role::Image).aria_label(label).w_full().h(px(height)).rounded(px(4.)).bg(c(BG_SUNK)).child(
         canvas(
             |_, _, _| (),
             move |b, _, window, _| {

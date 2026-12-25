@@ -24,8 +24,11 @@ pub fn full_grad() -> Background {
 }
 
 fn btn_base(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    let label = label.into();
     h_flex()
         .id(id)
+        .role(Role::Button)
+        .aria_label(label.clone())
         .flex_none()
         .h(px(30.))
         .px(px(14.))
@@ -36,7 +39,95 @@ fn btn_base(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Statefu
         .bg(c(PANEL))
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
-        .child(label.into())
+        .tab_index(0)
+        .focus_visible(|s| s.border_color(c(ACCENT)))
+        .child(label)
+}
+
+/// `.btn.ghost`: no frame until hovered.
+pub fn btn_ghost(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    btn_base(id, label).bg(c(BG).opacity(0.)).border_color(c(LINE).opacity(0.)).hover(|s| s.bg(c(BG)).border_color(c(LINE)))
+}
+
+/// `.btn:disabled`: dimmed. The caller leaves out the click handler too.
+pub fn disabled(b: Stateful<Div>, off: bool) -> Stateful<Div> {
+    if off { b.opacity(0.5).cursor_default() } else { b }
+}
+
+/// `.small` on a button: 24 px, 12.5 px text.
+pub fn small(b: Stateful<Div>) -> Stateful<Div> {
+    b.h(px(24.)).px(px(10.)).text_size(px(12.5))
+}
+
+/// What the HTML `title` attribute did.
+pub fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    move |window, cx| gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(window, cx)
+}
+
+/// h1–h3: the display face in white.
+pub fn heading(size: f32, text: impl Into<SharedString>) -> Div {
+    div().font_family(DISPLAY).text_size(px(size)).font_weight(FontWeight::BOLD).line_height(relative(1.15)).text_color(c(WHITE)).child(text.into())
+}
+
+/// A paragraph no wider than about 64 characters.
+pub fn para(text: impl Into<SharedString>, color: u32) -> Div {
+    div().max_w(px(520.)).text_color(c(color)).child(text.into())
+}
+
+/// A checkbox with its label; the whole thing is clickable.
+pub fn check(id: impl Into<ElementId>, on: bool, label: impl Into<SharedString>) -> Stateful<Div> {
+    let label = label.into();
+    h_flex()
+        .id(id)
+        .role(Role::CheckBox)
+        .aria_label(label.clone())
+        .aria_toggled(on.into())
+        .flex_none()
+        .gap(px(6.))
+        .cursor_pointer()
+        .tab_index(0)
+        .focus_visible(|s| s.text_color(c(ACCENT)))
+        .child(checkbox(on))
+        .child(label)
+}
+
+/// A radio button with its label.
+pub fn radio(id: impl Into<ElementId>, on: bool, label: impl Into<SharedString>) -> Stateful<Div> {
+    let ring = div().size(px(13.)).flex_none().rounded_full().border_1().flex().items_center().justify_center();
+    let ring = if on { ring.border_color(c(BLUE)).child(div().size(px(7.)).rounded_full().bg(c(BLUE))) } else { ring.border_color(c(0x858585)) };
+    let label = label.into();
+    h_flex()
+        .id(id)
+        .role(Role::RadioButton)
+        .aria_label(label.clone())
+        .aria_toggled(on.into())
+        .flex_none()
+        .gap(px(6.))
+        .cursor_pointer()
+        .tab_index(0)
+        .focus_visible(|s| s.text_color(c(ACCENT)))
+        .child(ring)
+        .child(label)
+}
+
+/// `.meter`: the player bar, with a tick where reserved slots start.
+pub fn meter(row: &crate::model::Row, height: f32, back: Hsla) -> Div {
+    let at = |n: u32| (n as f32 / row.max.max(1) as f32).min(1.);
+    div()
+        .relative()
+        .h(px(height))
+        .rounded(px(2.))
+        .bg(back)
+        .child(div().h_full().rounded(px(2.)).w(relative(at(row.humans + row.bots))).bg(if row.full { full_grad() } else { grad() }))
+        .when(row.reserved > 0, |d| {
+            d.child(div().absolute().top(px(-2.)).bottom(px(-2.)).left(relative(at(row.public_slots))).ml(px(-1.)).w(px(2.)).rounded(px(1.)).bg(c(WARN)))
+        })
+}
+
+/// The shadow under menus, dialogs and toasts.
+pub fn shadow(y: f32, blur: f32, alpha: f32) -> Vec<BoxShadow> {
+    vec![BoxShadow { color: c(0x000000).opacity(alpha), offset: point(px(0.), px(y)), blur_radius: px(blur), spread_radius: px(0.), inset: false }]
 }
 
 /// `.btn`: a pill with a border that turns blue on hover.
@@ -67,6 +158,8 @@ pub fn btn_icon(id: impl Into<ElementId>, icon: IconName) -> Stateful<Div> {
         .border_1()
         .border_color(c(LINE).opacity(0.))
         .cursor_pointer()
+        .tab_index(0)
+        .focus_visible(|s| s.border_color(c(ACCENT)))
         .hover(|s| s.bg(c(BG)).border_color(c(LINE)))
         .child(Icon::new(icon).size(px(16.)))
 }
@@ -105,6 +198,20 @@ pub fn field() -> Div {
         .rounded(px(8.))
         .bg(c(BG_SUNK))
         .hover(|s| s.border_color(c(0x00365e)))
+}
+
+/// `textarea.field`
+pub fn textarea(state: &Entity<gpui_kit::component::input::TextareaState>, height: f32) -> Div {
+    use gpui_kit::component::input::Textarea;
+    div()
+        .w_full()
+        .px(px(2.))
+        .border_1()
+        .border_color(c(LINE))
+        .rounded(px(8.))
+        .bg(c(BG_SUNK))
+        .hover(|s| s.border_color(c(0x00365e)))
+        .child(Textarea::new(state).appearance(false).h(px(height)))
 }
 
 /// `.chip`: a tag pill in the tag's color.

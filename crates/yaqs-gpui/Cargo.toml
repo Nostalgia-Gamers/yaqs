@@ -1,12 +1,12 @@
 [package]
 name = "yaqs-gpui"
-version = "0.1.0"
-description = "Spike: the YAQS main screen in GPUI (gpui-kit), to compare against the Tauri app."
+version = "0.2.0"
+description = "YAQS: live game server watcher"
 edition = "2021"
 publish = false
 
 [[bin]]
-name = "yaqs-gpui"
+name = "yaqs"
 path = "src/main.rs"
 
 [dependencies]
@@ -17,7 +17,28 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 futures = "0.3"
 fastrand = "2"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "unstable-locales"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+base64 = "0.22"
+minisign-verify = "0.2"
+semver = "1"
+sys-locale = "0.3"
+dirs = "6"
+tempfile = "3"
+notify-rust = "4"
+# Reads the list the Tauri versions kept in WebView2's storage (migrate.rs).
+rusty-leveldb = "4"
+
+# Same for WebKitGTK's.
+[target.'cfg(target_os = "linux")'.dependencies]
+rusqlite = { version = "0.37", features = ["bundled"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6"
+windows-sys = { version = "0.61", features = ["Win32_Media_Audio"] }
+
+[dev-dependencies]
+gpui-kit = { version = "0.7", features = ["test-support"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
