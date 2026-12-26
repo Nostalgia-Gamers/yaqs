@@ -153,6 +153,11 @@ jobs:
           mkdir -p out
           cp crates/yaqs-gpui/target/release/bundle/nsis/*-setup.exe* out/
           cp crates/yaqs-gpui/target/release/bundle/portable/*-portable.exe* out/
+          # Only DLLs that come with Windows (see crates/yaqs-gpui/.cargo/config.toml).
+          if grep -qaiE 'vcruntime140|msvcp140' out/*-portable.exe; then
+            echo "the exe needs the Visual C++ runtime, which not every PC has" >&2
+            exit 1
+          fi
           ls -l out
 
       # Every installed copy updates itself, so a version that can't start would

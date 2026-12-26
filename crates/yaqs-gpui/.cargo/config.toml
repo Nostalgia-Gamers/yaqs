@@ -1,0 +1,4 @@
+# The C++ runtime goes inside the exe: not every PC has VCRUNTIME140.dll, and
+# without it YAQS wouldn't start at all.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
