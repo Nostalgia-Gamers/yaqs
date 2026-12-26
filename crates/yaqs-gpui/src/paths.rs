@@ -89,12 +89,30 @@ pub fn fit(window: WindowBounds, screens: &[Bounds<Pixels>]) -> WindowBounds {
     }
 }
 
+/// The part of a screen a window's inside may cover. On Windows GPUI adds the
+/// frame around the bounds it's given, half of its height above them and half
+/// below, so a window at the very top would lose its title bar.
+pub fn room(screen: Bounds<Pixels>, windows_frame: bool) -> Bounds<Pixels> {
+    if !windows_frame {
+        return screen;
+    }
+    let (x, y) = (px(8.), px(20.));
+    Bounds::new(screen.origin + point(x, y), size(screen.size.width - x * 2., screen.size.height - y * 2.))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
         Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+    }
+
+    #[test]
+    fn the_windows_frame_fits_too() {
+        let screen = rect(0., 0., 1024., 720.);
+        assert_eq!(room(screen, false), screen);
+        assert_eq!(room(screen, true), rect(8., 20., 1008., 680.));
     }
 
     #[test]

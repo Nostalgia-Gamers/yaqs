@@ -91,7 +91,7 @@ fn main() {
         let mut screens: Vec<_> = main.iter().map(|d| d.visible_bounds()).collect();
         screens.extend(cx.displays().iter().filter(|d| main.as_ref().is_none_or(|m| m.id() != d.id())).map(|d| d.visible_bounds()));
         let options = WindowOptions {
-            window_bounds: Some(paths::fit(place, &screens)),
+            window_bounds: Some(paths::fit(place, &screens.iter().map(|s| paths::room(*s, cfg!(windows))).collect::<Vec<_>>())),
             window_min_size: Some(size(px(900.), px(560.))),
             titlebar: Some(TitlebarOptions { title: Some("YAQS".into()), ..Default::default() }),
             app_id: Some("YAQS".into()),
