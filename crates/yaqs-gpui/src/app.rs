@@ -24,7 +24,7 @@ use futures::StreamExt;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::table::TableState;
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::cell::Cell;
@@ -994,17 +994,18 @@ impl Render for Yaqs {
             |_, _, _, _| {},
         );
 
-        v_flex()
+        // GNOME on Wayland leaves the title bar to the app; other desktops and
+        // Windows draw their own.
+        let title_bar = matches!(window.window_decorations(), Decorations::Client { .. }).then(|| {
+            TitleBar::new().child(div().flex_1().min_w_0().truncate().text_center().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(c(DIM)).child(self.title.clone()))
+        });
+        // Dialogs and their backdrop stay below the title bar, so the window
+        // can still be moved and closed.
+        let content = v_flex()
             .relative()
-            .size_full()
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key))
-            .bg(c(BG_DEEP))
-            .text_color(c(TEXT))
-            .font_family("Inter")
-            .text_size(px(14.))
-            .line_height(relative(1.4))
-            .font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1), ("cv11".into(), 1)])))
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .child(
                 h_flex()
                     .relative()
@@ -1031,6 +1032,19 @@ impl Render for Yaqs {
             .children(dialog)
             .children(ask)
             .children(suggestions)
-            .children(popup)
+            .children(popup);
+
+        v_flex()
+            .size_full()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
+            .bg(c(BG_DEEP))
+            .text_color(c(TEXT))
+            .font_family("Inter")
+            .text_size(px(14.))
+            .line_height(relative(1.4))
+            .font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1), ("cv11".into(), 1)])))
+            .children(title_bar)
+            .child(content)
     }
 }
