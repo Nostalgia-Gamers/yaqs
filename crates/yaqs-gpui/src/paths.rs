@@ -68,3 +68,46 @@ impl WindowPlace {
         if self.maximized { WindowBounds::Maximized(r) } else { WindowBounds::Windowed(r) }
     }
 }
+
+/// Moves and shrinks a window so all of it, title bar included, is on one of
+/// the screens: the one its middle is on, or the first (the main one). Small
+/// laptops, and places saved on a monitor that's gone, need it.
+pub fn fit(window: WindowBounds, screens: &[Bounds<Pixels>]) -> WindowBounds {
+    let on = |r: Bounds<Pixels>| {
+        let Some(s) = screens.iter().find(|s| s.contains(&r.center())).or(screens.first()) else { return r };
+        let size = size(r.size.width.min(s.size.width), r.size.height.min(s.size.height));
+        let clamp = |at: Pixels, len: Pixels, from: Pixels, room: Pixels| at.min(from + room - len).max(from);
+        Bounds::new(
+            point(clamp(r.origin.x, size.width, s.origin.x, s.size.width), clamp(r.origin.y, size.height, s.origin.y, s.size.height)),
+            size,
+        )
+    };
+    match window {
+        WindowBounds::Windowed(r) => WindowBounds::Windowed(on(r)),
+        WindowBounds::Maximized(r) => WindowBounds::Maximized(on(r)),
+        WindowBounds::Fullscreen(r) => WindowBounds::Fullscreen(on(r)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+    }
+
+    #[test]
+    fn windows_open_on_a_screen() {
+        let laptop = rect(0., 0., 1366., 728.);
+        let second = rect(1366., -200., 1920., 1080.);
+        let fitted = |r, screens: &[_]| fit(WindowBounds::Windowed(r), screens).get_bounds();
+        // The default size, centered on a screen too small for it.
+        assert_eq!(fitted(rect(-37., -76., 1440., 880.), &[laptop]), laptop);
+        assert_eq!(fitted(rect(100., 50., 1000., 600.), &[laptop]), rect(100., 50., 1000., 600.), "a good place stays");
+        assert_eq!(fitted(rect(1500., -100., 1000., 600.), &[laptop, second]), rect(1500., -100., 1000., 600.));
+        assert_eq!(fitted(rect(1500., -100., 1000., 600.), &[laptop]), rect(366., 0., 1000., 600.), "its monitor is gone");
+        assert_eq!(fitted(rect(5., 5., 10., 10.), &[]), rect(5., 5., 10., 10.));
+        assert!(matches!(fit(WindowBounds::Maximized(rect(0., 0., 9999., 9999.)), &[laptop]), WindowBounds::Maximized(r) if r == laptop));
+    }
+}

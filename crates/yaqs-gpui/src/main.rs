@@ -85,8 +85,13 @@ fn main() {
         theme::apply(cx);
 
         let place = paths::WindowPlace::load(&dir).map(|p| p.bounds());
+        let place = place.unwrap_or_else(|| WindowBounds::Windowed(Bounds::centered(None, size(px(1440.), px(880.)), cx)));
+        // The main screen first; without the taskbar.
+        let main = cx.primary_display();
+        let mut screens: Vec<_> = main.iter().map(|d| d.visible_bounds()).collect();
+        screens.extend(cx.displays().iter().filter(|d| main.as_ref().is_none_or(|m| m.id() != d.id())).map(|d| d.visible_bounds()));
         let options = WindowOptions {
-            window_bounds: Some(place.unwrap_or_else(|| WindowBounds::Windowed(Bounds::centered(None, size(px(1440.), px(880.)), cx)))),
+            window_bounds: Some(paths::fit(place, &screens)),
             window_min_size: Some(size(px(900.), px(560.))),
             titlebar: Some(TitlebarOptions { title: Some("YAQS".into()), ..Default::default() }),
             app_id: Some("YAQS".into()),

@@ -62,6 +62,15 @@ if (-not $new.Responding) { throw 'YAQS is not responding' }
 Write-Host "$Version window title: $($new.MainWindowTitle)"
 if ($new.MainWindowTitle -notmatch '2 \(0\)') { throw 'YAQS has no window, or not the list' }
 
+Add-Type -Namespace Win -Name Api -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool GetWindowRect(System.IntPtr h, out RECT r);
+public struct RECT { public int Left, Top, Right, Bottom; }
+'@
+$r = New-Object Win.Api+RECT
+$null = [Win.Api]::GetWindowRect($new.MainWindowHandle, [ref]$r)
+Write-Host "window: $($r.Left),$($r.Top) to $($r.Right),$($r.Bottom)"
+if ($r.Top -lt 0) { throw 'the title bar is off the screen' }
+
 Write-Host '== right version, and the list came along'
 Start-Process "$dir\yaqs.exe" -ArgumentList '--version' -Wait -RedirectStandardOutput "$env:RUNNER_TEMP\version.txt"
 $got = (Get-Content "$env:RUNNER_TEMP\version.txt" -Raw).Trim()
