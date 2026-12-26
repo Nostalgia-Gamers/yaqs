@@ -20,13 +20,28 @@ Write-Host '== install 0.1.3 and give it a list'
 $old = "$env:RUNNER_TEMP\yaqs-0.1.3-setup.exe"
 Invoke-WebRequest 'https://github.com/Nostalgia-Gamers/yaqs/releases/download/v0.1.3/YAQS_0.1.3_x64-setup.exe' -OutFile $old
 Start-Process $old -ArgumentList '/S' -Wait
-$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=9222'
-$app = Start-Process "$dir\yaqs.exe" -PassThru
-node "$PSScriptRoot\windows_smoke.mjs"
-if ($LASTEXITCODE) { Screenshot $Shot; throw 'could not give the old version a list' }
-$null = $app.CloseMainWindow()
-if (-not $app.WaitForExit(15000)) { $app.Kill() }
-Remove-Item Env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
+function Open-Old {
+  $p = Start-Process "$dir\yaqs.exe" -PassThru
+  Start-Sleep 15
+  $p.Refresh()
+  if ($p.HasExited) { throw '0.1.3 did not stay open' }
+  $p
+}
+function Close-Old($p) {
+  $null = $p.CloseMainWindow()
+  if (-not $p.WaitForExit(15000)) { $p.Kill() }
+  Start-Sleep 5 # its webview processes finish on their own
+}
+Close-Old (Open-Old) # makes the webview's profile
+node "$PSScriptRoot\windows_smoke.mjs" "$env:LOCALAPPDATA\ar.nostalgia.yaqs\EBWebView"
+if ($LASTEXITCODE) { throw 'could not write the list' }
+
+# The title counts servers that are down: both, as nothing listens there.
+$app = Open-Old
+Screenshot ($Shot -replace '\.png$', '-before.png')
+Write-Host "0.1.3 window title: $($app.MainWindowTitle)"
+if ($app.MainWindowTitle -notmatch '2 \(0\)') { throw 'the old version does not see the list' }
+Close-Old $app
 
 Write-Host '== update it the way the updater does'
 Start-Process $Setup -ArgumentList '/P', '/R', '/UPDATE'
@@ -44,8 +59,8 @@ Screenshot $Shot
 $new.Refresh()
 if ($new.HasExited) { throw "YAQS closed by itself, exit code $($new.ExitCode)" }
 if (-not $new.Responding) { throw 'YAQS is not responding' }
-Write-Host "window title: $($new.MainWindowTitle)"
-if ($new.MainWindowTitle -notmatch 'YAQS') { throw 'YAQS has no window' }
+Write-Host "$Version window title: $($new.MainWindowTitle)"
+if ($new.MainWindowTitle -notmatch '2 \(0\)') { throw 'YAQS has no window, or not the list' }
 
 Write-Host '== right version, and the list came along'
 Start-Process "$dir\yaqs.exe" -ArgumentList '--version' -Wait -RedirectStandardOutput "$env:RUNNER_TEMP\version.txt"

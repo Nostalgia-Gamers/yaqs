@@ -166,12 +166,12 @@ jobs:
         shell: pwsh
         run: tools/windows_smoke.ps1 (Get-Item out/*-setup.exe).FullName '${{ steps.version.outputs.value }}' "$PWD/smoke.png"
 
-      - name: Upload the screenshot
+      - name: Upload the screenshots
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: windows-screenshot
-          path: smoke.png
+          name: windows-screenshots
+          path: smoke*.png
           if-no-files-found: ignore
           retention-days: 7
 
