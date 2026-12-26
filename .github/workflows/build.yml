@@ -155,6 +155,21 @@ jobs:
           cp crates/yaqs-gpui/target/release/bundle/portable/*-portable.exe* out/
           ls -l out
 
+      # Every installed copy updates itself, so a version that can't start would
+      # strand them all. See the script.
+      - name: Update a real 0.1.3 install and open it
+        shell: pwsh
+        run: tools/windows_smoke.ps1 (Get-Item out/*-setup.exe).FullName '${{ steps.version.outputs.value }}' "$PWD/smoke.png"
+
+      - name: Upload the screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-screenshot
+          path: smoke.png
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
