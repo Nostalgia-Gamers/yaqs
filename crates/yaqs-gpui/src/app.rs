@@ -150,13 +150,13 @@ impl Yaqs {
         ];
 
         // Live results: the poller flushes every 200 ms.
-        let updates = cx.spawn(async move |this, cx| {
+        let updates = cx.spawn_in(window, async move |this, cx| {
             let mut rx = rx;
             while let Some(mut batch) = rx.next().await {
                 while let Ok(more) = rx.try_recv() {
                     batch.extend(more);
                 }
-                if this.update(cx, |this, cx| this.apply(batch, cx)).is_err() {
+                if this.update_in(cx, |this, window, cx| this.apply(batch, window, cx)).is_err() {
                     break;
                 }
             }
@@ -364,7 +364,7 @@ impl Yaqs {
     // Live data
 
     /// Takes in results and wakes only the panels whose numbers changed.
-    fn apply(&mut self, batch: Batch, cx: &mut Context<Self>) {
+    fn apply(&mut self, batch: Batch, window: &mut Window, cx: &mut Context<Self>) {
         let events = self.live.apply(batch);
         let mut fired = vec![];
         let mut selected = false;
@@ -378,6 +378,9 @@ impl Yaqs {
         let totals = Totals::count(&self.state, &self.live);
         if totals != self.totals {
             self.totals = totals;
+            // Not left to render(): a minimized or covered window isn't drawn,
+            // and its title is what the taskbar or a panel shows.
+            self.update_title(window);
             self.sidebar_view.update(cx, |_, cx| cx.notify());
             self.chart_view.update(cx, |_, cx| cx.notify());
         }
