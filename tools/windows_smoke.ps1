@@ -20,6 +20,12 @@ Write-Host '== install 0.1.3 and give it a list'
 $old = "$env:RUNNER_TEMP\yaqs-0.1.3-setup.exe"
 Invoke-WebRequest 'https://github.com/Nostalgia-Gamers/yaqs/releases/download/v0.1.3/YAQS_0.1.3_x64-setup.exe' -OutFile $old
 Start-Process $old -ArgumentList '/S' -Wait
+# 0.1.3 looks for updates 3 s after it opens and would replace itself with the
+# latest release in the middle of this, so it can't reach GitHub for now.
+$hosts = "$env:SystemRoot\System32\drivers\etc\hosts"
+$hostsBefore = [IO.File]::ReadAllBytes($hosts)
+Add-Content $hosts "`r`n127.0.0.1 github.com"
+ipconfig /flushdns | Out-Null
 function Open-Old {
   $p = Start-Process "$dir\yaqs.exe" -PassThru
   Start-Sleep 15
@@ -42,6 +48,8 @@ Screenshot ($Shot -replace '\.png$', '-before.png')
 Write-Host "0.1.3 window title: $($app.MainWindowTitle)"
 if ($app.MainWindowTitle -notmatch '2 \(0\)') { throw 'the old version does not see the list' }
 Close-Old $app
+[IO.File]::WriteAllBytes($hosts, $hostsBefore)
+ipconfig /flushdns | Out-Null
 
 Write-Host '== update it the way the updater does'
 Start-Process $Setup -ArgumentList '/P', '/R', '/UPDATE'
